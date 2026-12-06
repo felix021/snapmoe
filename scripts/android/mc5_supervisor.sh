@@ -22,11 +22,11 @@ if [ "$UPTIME_S" -lt 60 ]; then
 fi
 
 while [ ! -f "$STOPFLAG" ]; do
-    MODEL=/data/adb/mc5/models/minicpm5_v2_q25.mc5
+    MODEL=/data/adb/mc5/models/minicpm5_v2_q4.mc5
     HOST=127.0.0.1
     PORT=18080
-        CTX=131072
-    KV_TYPE=q8q4
+    CTX=131072
+    KV_TYPE=q8
     KV_SLOTS=4
     KV_MAX_MB=1536
     RAM_MB=2800

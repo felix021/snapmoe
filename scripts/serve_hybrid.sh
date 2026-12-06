@@ -2,17 +2,17 @@
 # Foreground launcher for SnapMoE NPU-First Hybrid HTTP Server (OpenAI + Anthropic API)
 #
 # Example:
-#   MODEL_PATH=/data/local/tmp/snapmoe/models/minicpm5_v2_q25.mc5 ./scripts/serve_hybrid.sh
+#   MODEL_PATH=/data/local/tmp/snapmoe/models/minicpm5_v2_q4.mc5 ./scripts/serve_hybrid.sh
 #   ADB="adb -s <device-serial>" MODEL_PATH=/path/on/phone/model.mc5 ./scripts/serve_hybrid.sh --port 18080
 set -euo pipefail
 
 ADB="${ADB:-adb}"
 DEV_DIR="${DEV_DIR:-/data/local/tmp/snapmoe}"
-MODEL_PATH="${MODEL_PATH:-/data/local/tmp/snapmoe/models/minicpm5_v2_q25.mc5}"
+MODEL_PATH="${MODEL_PATH:-/data/local/tmp/snapmoe/models/minicpm5_v2_q4.mc5}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-18080}"
 CTX="${CTX:-131072}"
-KV_TYPE="${KV_TYPE:-q8q4}"
+KV_TYPE="${KV_TYPE:-q8}"
 KV_SLOTS="${KV_SLOTS:-4}"
 KV_MAX_MB="${KV_MAX_MB:-1536}"
 IDLE_UNLOAD="${IDLE_UNLOAD:-180}"

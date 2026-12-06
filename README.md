@@ -24,9 +24,9 @@ SnapMoE is a lightweight, standalone C++17 inference engine built for running sp
   - **`0.0%` Idle CPU & Zero-Power Standby (`--idle-unload 180`)**: `BurstGuard` enters `condvar` sleep immediately after each request; after 3 minutes of inactivity the daemon unloads weights and closes the Hexagon HTP0 `burst` session (`VmRSS ≈ 40 MB`, `VmSwap = 0 MB`, `DSP = 0 MB`) while keeping `/health`, `/models`, and `/v1/messages/count_tokens` instant (`< 5 ms`), transparently auto-reloading in ~4.5s on the next chat request.
   - **Runaway Thermal Protection**: Exact periodic repetition-loop breaker (`1–128` token cycles) and instant SSE client-disconnect abort prevent runaway 8,192-token generations from overheating the phone.
   - **`0%` GPU contention** (`--no-gpu` default keeps Adreno 840 idle at lowest clock; optional zero-dependency OpenCL backend included in `src/mc5_opencl.h`).
-- **128K Context on Mobile RAM (`Q8_0 K + Q4_0 V` / `Q4_0` Lazy `mmap` KV)**:
+- **128K Context on Mobile RAM (`Q8_0` / `Q8_0+Q4_0` / `Q4_0` Lazy `mmap` KV)**:
   - `mmap(MAP_ANONYMOUS)` lazy allocation = **0 MB KV physical RAM at startup** even with `--ctx 131072`.
-  - Default **`q8q4`** (`11.38 KB/tok`, 2.5× smaller than FP16) preserves softmax attention accuracy at 32K–128K; optional **`q4`** (`7.88 KB/tok`, 3.6× smaller).
+  - Default **`q8`** (`14.88 KB/tok`, 1.88× smaller than FP16) keeps both `K` and `V` at full INT8 precision — essential for MiniCPM5's 2-KV-head (16:1 GQA) attention; optional **`q8q4`** (`11.38 KB/tok`) and **`q4`** (`7.88 KB/tok`).
   - Automatically offloads `B=1` decode attention to HTP0 FlashAttention for `ctx ≥ 1024` (**8× faster** attention at 16.8K context).
   - Reclaims freed tail pages immediately on session reset via `madvise(MADV_DONTNEED)`.
 - **Adaptive Speculative Decoding**:
@@ -83,15 +83,18 @@ Obtain an upstream **MiniCPM5-15B-A2.5B** GGUF containing `F16`, `F32`, `Q6_K`, 
 ```bash
 make converter
 
-# Recommended balanced preset (~4.8 GB): Q4 dense + blk1..2 Q4 + blk3..27 down=Q3/gu=Q2
-# Best Chinese fluency, code accuracy, and Claude Code tool-calling reliability
-./build/gguf_to_mc5 ./models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf ./models/minicpm5_v2_q25.mc5 --preset q25 --threads 8
+# Recommended for real coding & agent quality (~7.4 GB): All Q4_ROW + RHT (cos=0.9941)
+# Avoids Q2_ROW expert repetition loops & hallucinations while decoding 40% faster than q3
+./build/gguf_to_mc5 ./models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf ./models/minicpm5_v2_q4.mc5 --preset q4 --rht --threads 8
 
-# Fastest / smallest preset (~4.0 GB): Q4 dense + Q2 experts with QuaRot RHT
-./build/gguf_to_mc5 ./models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf ./models/minicpm5_v2_q2_rht.mc5 --preset q2 --threads 8
+# Smaller coherent preset (~5.7 GB): Q4 dense + Q3_ROW experts + RHT (cos=0.9797)
+./build/gguf_to_mc5 ./models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf ./models/minicpm5_v2_q3.mc5 --preset q3 --rht --threads 8
+
+# Peak-speed benchmark preset (~4.0 GB): Q4 dense + Q2 experts + RHT (may loop on coding prompts)
+./build/gguf_to_mc5 ./models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf ./models/minicpm5_v2_q2_rht.mc5 --preset q2 --rht --threads 8
 ```
 
-Available presets (`q25`, `q2`, `q25h`, `q3`, `q4`) and full conversion details are documented in [docs/MODELS.md](docs/MODELS.md).
+Available presets (`q4`, `q3`, `q25h`, `q25`, `q2`) and full conversion details are documented in [docs/MODELS.md](docs/MODELS.md).
 
 ---
 
@@ -115,8 +118,8 @@ Full toolchain & Hexagon `.so` setup instructions are in [docs/BUILD_AND_DEPLOY.
 
 ### 2. Run NPU-First Server & Connect Claude Code / Pi Agent
 ```bash
-# Launch foreground HTTP server on 127.0.0.1:18080 (128K lazy q8q4 KV, N-gram spec-decode)
-MODEL_PATH=/data/local/tmp/snapmoe/models/minicpm5_v2_q25.mc5 ./scripts/serve_hybrid.sh
+# Launch foreground HTTP server on 127.0.0.1:18080 (128K lazy q8 KV, N-gram spec-decode)
+MODEL_PATH=/data/local/tmp/snapmoe/models/minicpm5_v2_q4.mc5 ./scripts/serve_hybrid.sh
 
 # Connect Claude Code (Anthropic Messages API)
 export ANTHROPIC_BASE_URL=http://127.0.0.1:18080

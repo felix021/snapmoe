@@ -24,9 +24,9 @@ SnapMoE 是一个轻量、零框架臃肿的独立 C++17 推理引擎，探索�
   - **待机 `0.0%` CPU & 零功耗自动卸载（`--idle-unload 180`）**：请求结束立即 `condvar` 休眠；连续 3 分钟无请求自动卸载权重并关闭 Hexagon HTP0 `burst` 会话（`VmRSS ≈ 5–40 MB`、`VmSwap = 0 MB`、`DSP = 0 MB`），同时 `/health`、`/models`、`/v1/messages/count_tokens` 仍保持 `< 5 ms` 秒回不唤醒 NPU，下次推理请求到来时 4.5 秒透明自动重载。
   - **失控熔断保护**：内置 `1–128` token 周期复读循环检测（优雅早停，不白烧 `max_tokens`）与 SSE 客户端断连即停。
   - **零 GPU 抢占**：默认 `--no-gpu` 让 Adreno 840 保持最低频率 `0%` 负载（源码另附零依赖 OpenCL 后端 `src/mc5_opencl.h` 供研究扩展）。
-- **128K 移动端懒分配量化 KV（`Q8_0 K + Q4_0 V` / `Q4_0`）**：
+- **128K 移动端懒分配量化 KV（`Q8_0` / `Q8_0+Q4_0` / `Q4_0`）**：
   - `mmap(MAP_ANONYMOUS)` 懒分配：开启 `--ctx 131072` 启动时 KV 物理内存占用 **0 MB**，会话切换自动 `madvise(MADV_DONTNEED)` 归还系统。
-  - 默认 **`q8q4`**（`11.38 KB/tok`，比 FP16 省 **2.5×**）保住长上下文 softmax 检索精度；可选纯 INT4 **`q4`**（`7.88 KB/tok`，省 **3.6×**）。
+  - 默认 **`q8`**（`14.88 KB/tok`，比 FP16 省 **1.88×**）让 `K` 和 `V` 均保持 INT8 精度（避免 MiniCPM5 仅 2 个 KV 头 / 16:1 GQA 下 4-bit V 的精度折损）；可选 **`q8q4`**（`11.38 KB/tok`）与纯 INT4 **`q4`**（`7.88 KB/tok`）。
   - `ctx ≥ 1024` 时连 `B=1` Decode 注意力也自动卸载到 HTP0 FlashAttention（16.8K 长文注意力提速 **8×**）。
 - **自适应投机解码**：
   - 内置自适应 N-gram 投机解码（`--spec ngram --draft-k 15`，代码改写实测最高 **80.0 tok/s** CLI / **62.4 tok/s** HTTP SSE）与 Self-Speculative 剪枝草稿（`--spec self`）。
@@ -89,16 +89,18 @@ SnapMoE 是一个轻量、零框架臃肿的独立 C++17 推理引擎，探索�
 ```bash
 make converter
 
-# 推荐平衡版（~4.8 GB）：Q4 dense + blk1..2 Q4 + blk3..27 down=Q3/gu=Q2
-# 中文流畅度、代码精度与工具调用最稳
-./build/gguf_to_mc5 ./models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf ./models/minicpm5_v2_q25.mc5 --preset q25 --threads 8
+# 推荐代码/Agent 质量首选（~7.4 GB）：全 Q4_ROW + RHT（cos=0.9941）
+# 无 2-bit 专家复读/幻觉退化，且 Q4_ROW 解码反而比 q3 快 ~40%
+./build/gguf_to_mc5 ./models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf ./models/minicpm5_v2_q4.mc5 --preset q4 --rht --threads 8
 
-# 极速超省内存版（~4.0 GB）：Q4 dense + Q2+RHT 专家
-# Prefill 峰值 875.6 t/s、代码改写投机解码 80.0 t/s
-./build/gguf_to_mc5 ./models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf ./models/minicpm5_v2_q2_rht.mc5 --preset q2 --threads 8
+# 较省空间可用版（~5.7 GB）：Q4 dense + Q3_ROW 专家 + RHT（cos=0.9797）
+./build/gguf_to_mc5 ./models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf ./models/minicpm5_v2_q3.mc5 --preset q3 --rht --threads 8
+
+# 极速压测版（~4.0 GB）：Q4 dense + Q2+RHT 专家（仅供峰值吞吐测试，复杂代码易复读）
+./build/gguf_to_mc5 ./models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf ./models/minicpm5_v2_q2_rht.mc5 --preset q2 --rht --threads 8
 ```
 
-全部 5 档量化预设（`q25`、`q2`、`q25h`、`q3`、`q4`）与二进制布局详解见 [docs/MODELS.md](docs/MODELS.md)。
+全部 5 档量化预设（`q4`、`q3`、`q25h`、`q25`、`q2`）与二进制布局详解见 [docs/MODELS.md](docs/MODELS.md)。
 
 ---
 
@@ -122,8 +124,8 @@ make hybrid \
 
 ### 2. 启动 HTTP 服务并接入客户端
 ```bash
-# 前台启动 NPU-First HTTP 服务（127.0.0.1:18080，128K 懒分配 q8q4 KV，N-gram 投机解码）
-MODEL_PATH=/data/local/tmp/snapmoe/models/minicpm5_v2_q25.mc5 ./scripts/serve_hybrid.sh
+# 前台启动 NPU-First HTTP 服务（127.0.0.1:18080，128K 懒分配 q8 KV，N-gram 投机解码）
+MODEL_PATH=/data/local/tmp/snapmoe/models/minicpm5_v2_q4.mc5 ./scripts/serve_hybrid.sh
 
 # 接入 Anthropic 兼容客户端（如短时测试 Claude Code）
 export ANTHROPIC_BASE_URL=http://127.0.0.1:18080

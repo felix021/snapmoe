@@ -3,7 +3,7 @@
 set -euo pipefail
 
 BIN="${BIN:-./build/mc5_engine}"
-MODEL="${MODEL:-./models/minicpm5_v2_q25.mc5}"
+MODEL="${MODEL:-./models/minicpm5_v2_q4.mc5}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-18080}"
 CTX="${CTX:-4096}"

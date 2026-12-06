@@ -1447,13 +1447,13 @@ int main(int argc, char **argv) {
             "Usage: %s -m <model.mc5> [options]\n"
             "  Inference : [-p <prompt>|-f <file>] [-n 48] [-c 2048] [--chat] [--bench-pp N]\n"
             "  Serving   : --serve [--host 127.0.0.1] [--port 18080] [--model-name minicpm5-15b-a2.5b] [--idle-unload 180] [--kv-slots 4] [--kv-max-mb 1536]\n"
-            "  Hybrid    : [--htp-lib ./lib] [--npu-frac 0.85] [--dec-dev gpu|npu-gpu|cpu] [--no-gpu] [--threads 4] [--kv-type q8q4|q4|f16]\n"
+            "  Hybrid    : [--htp-lib ./lib] [--npu-frac 0.85] [--dec-dev gpu|npu-gpu|cpu] [--no-gpu] [--threads 4] [--kv-type q8|q8q4|q4|f16]\n"
             "  SpecDecode: [--spec none|ngram|self|bench-verify] [--draft-k 5] [--draft-topk 2] [--draft-skip 2]\n",
             argv[0]);
         return 1;
     }
     const char *model_path = nullptr, *prompt_file = nullptr, *htp_lib = "./lib";
-    std::string prompt = "Hello", host = "127.0.0.1", model_name = "minicpm5-15b-a2.5b", spec_mode = "none", dec_dev = "gpu", kv_type_str = "q8q4";
+    std::string prompt = "Hello", host = "127.0.0.1", model_name = "minicpm5-15b-a2.5b", spec_mode = "none", dec_dev = "gpu", kv_type_str = "q8";
     int n_gen = 48, ctx_len = 0, topk = -1, cache_slots = 0, pin_layers = -1, ram_mb = 3450, n_threads = 4, draft_k = 5, draft_topk = 2, draft_skip = 0, bench_pp = 0, port = 18080, idle_unload = 0, kv_slots = 4, kv_max_mb = 1536;
     float exp_mass = 1.0f, npu_frac = 0.85f;
     bool use_chat = false, preload = true, warmup_run = false, serve_mode = false, default_thinking = false, use_gpu = true;

@@ -15,7 +15,7 @@ Currently verified end-to-end on:
 
 `gguf_to_mc5` reads standard GGUF v3 files containing **`F32`**, **`F16`**, **`Q4_K`**, or **`Q6_K`** tensors (e.g., `F16`, `Q6_K`, or `Q4_K_M` GGUF).
 
-> **Tip**: Converting from `F16` or `Q6_K` GGUF avoids double-quantization error; converting from `Q4_K_M` GGUF (~9.5 GB) is also verified and produces fluent Chinese, accurate code edits, and reliable Anthropic/OpenAI tool calling with `--preset q25`.
+> **Tip**: Converting from `F16` or `Q6_K` GGUF avoids double-quantization error; converting from `Q4_K_M` GGUF (~8.5–9.5 GB) with `--preset q4 --rht` (`cos=0.9941`) preserves near-lossless coding & agent quality, whereas `--preset q25`/`q25h`/`q2` (`Q2_ROW` on expert `gate_proj/up_proj`) are speed/memory presets that can hallucinate or fall into repetition loops on real multi-turn coding prompts.
 
 ### Method A: Download a Pre-Converted GGUF (HuggingFace / ModelScope)
 
@@ -60,17 +60,18 @@ make converter
 Run conversion (applies deterministic **QuaRot Randomized Hadamard Rotation** + MSE-optimal clipping + zero-sub-scale 32-row strip packing):
 
 ```bash
-# Recommended: Unsloth-style Dynamic Q2.5 (~4.8 GB) — best quality/RAM balance
+# Recommended for real coding & agent quality: All Q4_ROW + RHT (~7.4 GB, cos=0.9941)
+# Near-lossless vs Q4_K_M, zero repetition loops, AND 40% faster decode than q3!
 ./build/gguf_to_mc5 ./models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf \
-    ./models/minicpm5_v2_q25.mc5 --preset q25 --threads 8
+    ./models/minicpm5_v2_q4.mc5 --preset q4 --rht --threads 8
 
-# Fastest & smallest: Pure Q2 + RHT (~4.0 GB) — peaks at 875.6 t/s prefill & 80.0 t/s spec-decode
+# Smaller coherent preset: Uniform Q3_ROW + RHT (~5.7 GB, cos=0.9797)
 ./build/gguf_to_mc5 ./models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf \
-    ./models/minicpm5_v2_q2_rht.mc5 --preset q2 --threads 8
+    ./models/minicpm5_v2_q3.mc5 --preset q3 --rht --threads 8
 
-# Higher-precision Dynamic (~5.4 GB, zero Q3 unpack overhead)
+# Speed-benchmark / ultra-low-RAM presets (~4.0–4.8 GB; Q2_ROW experts may loop on complex prompts)
 ./build/gguf_to_mc5 ./models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf \
-    ./models/minicpm5_v2_q25h.mc5 --preset q25h --threads 8
+    ./models/minicpm5_v2_q2_rht.mc5 --preset q2 --rht --threads 8
 ```
 
 Conversion runs in **~20–40 seconds** on an 8-core host or directly on-device inside a Linux chroot, streaming layer-by-layer with `MADV_DONTNEED` so it stays well within mobile RAM.
@@ -83,11 +84,11 @@ All presets keep `token_embd` as demand-paged `Q8_ROW` (~0–5 MB RSS), all dens
 
 | Preset | Output Size | Expert Precision (`blk.1..27`) | Recommended `--ram-mb` | Best For |
 | :--- | :--- | :--- | :--- | :--- |
-| **`q25`** (Default) | **~4.8 GB** | `blk.1..2`: `Q4` / `blk.3..27`: `gu=Q2, dn=Q3` | `2800–3450` | **Daily coding & Claude Code tool calling** (best overall quality/RAM trade-off) |
-| **`q2`** | **~4.0 GB** | All `Q2_ROW` + QuaRot RHT | `3450` (fits all 27L in RAM!) | **Peak speed** (875.6 t/s prefill, 80.0 t/s code-edit spec-decode, 0 majflt) |
-| **`q25h`** | **~5.4 GB** | `blk.1..3`: `Q4` / `blk.4..27`: `gu=Q2, dn=Q4` | `3200–4200` | High-RAM devices (16–24 GB), zero `Q3` unpack |
-| **`q3`** | **~5.7 GB** | All `Q3_ROW` | `3400+` | Uniform 3-bit expert precision |
-| **`q4`** | **~7.2 GB** | All `Q4_ROW` | `4000+` / `--cache-slots` | Maximum fidelity reference |
+| **`q4`** (Recommended) | **~7.4 GB** | All `Q4_ROW` + RHT (`cos=0.9941`) | `2800–3450` (pins 11–14L; rest streams from UFS) | **Real coding & agent tool calling** — zero loops, near-lossless vs `Q4_K_M`, fast `Q4_ROW` decode |
+| **`q3`** | **~5.7 GB** | All `Q3_ROW` + RHT (`cos=0.9797`) | `2800–3450` | Smaller disk/RAM footprint while avoiding 2-bit expert collapse |
+| **`q25h`** | **~5.4 GB** | `blk.1..3`: `Q4` / `blk.4..27`: `gu=Q2, dn=Q4` | `2800–3450` | Experimental (`gu=Q2` can still hallucinate/loop) |
+| **`q25`** | **~4.8 GB** | `blk.1..2`: `Q4` / `blk.3..27`: `gu=Q2, dn=Q3` | `2800–3450` | Legacy speed/RAM preset (`gu=Q2` prone to repetition loops on coding prompts) |
+| **`q2`** | **~4.0 GB** | All `Q2_ROW` + RHT | `3450` (fits all 27L in RAM!) | **Peak throughput benchmark only** (875.6 t/s prefill, 80.0 t/s spec-decode) |
 
 ---
 

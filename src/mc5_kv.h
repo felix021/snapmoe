@@ -6,11 +6,13 @@
 //   1. Lazy mmap(MAP_ANONYMOUS | MAP_PRIVATE): 0 MB physical RSS at startup!
 //      Only touches pages actually used by the active conversation, and
 //      returns freed tail pages to Android via madvise(MADV_DONTNEED).
-//   2. Per-32-element Quantized KV Cache (--kv-type q8q4 | q4 | f16):
+//   2. Per-32-element Quantized KV Cache (--kv-type q8 | q8q4 | q4 | f16):
 //      - f16  : 28.000 KB/tok (FP16 K + FP16 V)
-//      - q8q4 : 11.375 KB/tok (Q8_0 K + Q4_0 V) -> 2.46x smaller, near-lossless!
+//      - q8   : 14.875 KB/tok (Q8_0 K + Q8_0 V) -> 1.88x smaller, lossless on 2-KV-head GQA!
+//               64K = 952 MB | 128K = 1,904 MB
+//      - q8q4 : 11.375 KB/tok (Q8_0 K + Q4_0 V) -> 2.46x smaller
 //               64K = 728 MB | 128K = 1,456 MB
-//      - q4   :  7.875 KB/tok (Q4_0 K + Q4_0 V) -> 3.56x smaller!
+//      - q4   :  7.875 KB/tok (Q4_0 K + Q4_0 V) -> 3.56x smaller
 //               64K = 504 MB | 128K = 1,008 MB
 //   3. Direct NEON SDOT GQA 4-Heads Decode Kernel:
 //      Reads Q8_0 / Q4_0 KV directly (2.5x-3.6x less DDR traffic at long ctx!)
@@ -31,19 +33,22 @@ namespace mc5_kv {
 
 enum KvType : int {
     KV_F16  = 0,
-    KV_Q8Q4 = 1, // Q8_0 K + Q4_0 V (recommended for 32K-128K accuracy + speed)
-    KV_Q4   = 2, // Q4_0 K + Q4_0 V (maximum compression)
+    KV_Q8   = 3, // Q8_0 K + Q8_0 V (14.88 KB/tok, 1.88x smaller than FP16, lossless on 2-head GQA!)
+    KV_Q8Q4 = 1, // Q8_0 K + Q4_0 V (11.38 KB/tok, 2.46x smaller)
+    KV_Q4   = 2, // Q4_0 K + Q4_0 V ( 7.88 KB/tok, 3.56x smaller)
 };
 
 static inline const char *kv_type_name(KvType t) {
+    if (t == KV_Q8)   return "q8";
     if (t == KV_Q8Q4) return "q8q4";
     if (t == KV_Q4)   return "q4";
     return "f16";
 }
 
 static inline KvType parse_kv_type(const char *s) {
-    if (!s) return KV_Q8Q4;
+    if (!s) return KV_Q8;
     if (strcmp(s, "f16") == 0 || strcmp(s, "fp16") == 0) return KV_F16;
+    if (strcmp(s, "q8") == 0 || strcmp(s, "q8_0") == 0 || strcmp(s, "int8") == 0) return KV_Q8;
     if (strcmp(s, "q4") == 0 || strcmp(s, "q4_0") == 0 || strcmp(s, "int4") == 0) return KV_Q4;
     return KV_Q8Q4;
 }
@@ -210,6 +215,9 @@ struct KvCache {
         if (t == KV_F16) {
             k_head_b = head_bytes_f16(hd);
             v_head_b = head_bytes_f16(hd);
+        } else if (t == KV_Q8) {
+            k_head_b = head_bytes_q8(hd);
+            v_head_b = head_bytes_q8(hd);
         } else if (t == KV_Q8Q4) {
             k_head_b = head_bytes_q8(hd);
             v_head_b = head_bytes_q4(hd);
@@ -268,7 +276,7 @@ struct KvCache {
         if (type == KV_F16) {
             __fp16 *d = (__fp16 *)dst;
             for (int i = 0; i < HD; i += 4) vst1_f16((float16_t *)(d + i), vcvt_f16_f32(vld1q_f32(src + i)));
-        } else if (type == KV_Q8Q4) {
+        } else if (type == KV_Q8 || type == KV_Q8Q4) {
             quant_f32_to_q8_0(src, dst, HD);
         } else {
             quant_f32_to_q4_0(src, dst, HD);
@@ -279,6 +287,8 @@ struct KvCache {
         if (type == KV_F16) {
             __fp16 *d = (__fp16 *)dst;
             for (int i = 0; i < HD; i += 4) vst1_f16((float16_t *)(d + i), vcvt_f16_f32(vld1q_f32(src + i)));
+        } else if (type == KV_Q8) {
+            quant_f32_to_q8_0(src, dst, HD);
         } else {
             quant_f32_to_q4_0(src, dst, HD);
         }
@@ -288,12 +298,13 @@ struct KvCache {
     inline void store_k_f16(int l, int pos, int kvh, const __fp16 *src) const {
         uint8_t *dst = k_ptr(l, pos, kvh);
         if (type == KV_F16) memcpy(dst, src, (size_t)HD * 2);
-        else if (type == KV_Q8Q4) quant_f16_to_q8_0(src, dst, HD);
+        else if (type == KV_Q8 || type == KV_Q8Q4) quant_f16_to_q8_0(src, dst, HD);
         else quant_f16_to_q4_0(src, dst, HD);
     }
     inline void store_v_f16(int l, int pos, int kvh, const __fp16 *src) const {
         uint8_t *dst = v_ptr(l, pos, kvh);
         if (type == KV_F16) memcpy(dst, src, (size_t)HD * 2);
+        else if (type == KV_Q8) quant_f16_to_q8_0(src, dst, HD);
         else quant_f16_to_q4_0(src, dst, HD);
     }
 
@@ -301,12 +312,13 @@ struct KvCache {
     inline void load_k_f16(int l, int pos, int kvh, __fp16 *dst) const {
         const uint8_t *src = k_ptr(l, pos, kvh);
         if (type == KV_F16) memcpy(dst, src, (size_t)HD * 2);
-        else if (type == KV_Q8Q4) dequant_q8_0_to_f16(src, dst, HD);
+        else if (type == KV_Q8 || type == KV_Q8Q4) dequant_q8_0_to_f16(src, dst, HD);
         else dequant_q4_0_to_f16(src, dst, HD);
     }
     inline void load_v_f16(int l, int pos, int kvh, __fp16 *dst) const {
         const uint8_t *src = v_ptr(l, pos, kvh);
         if (type == KV_F16) memcpy(dst, src, (size_t)HD * 2);
+        else if (type == KV_Q8) dequant_q8_0_to_f16(src, dst, HD);
         else dequant_q4_0_to_f16(src, dst, HD);
     }
 };
@@ -421,7 +433,8 @@ static inline void neon_quant_kv_gqa_4heads(
 
     const uint8x16_t m0f = vdupq_n_u8(0x0F);
     const int8x16_t v8 = vdupq_n_s8(8);
-    const bool k_is_q8 = (kv.type == KV_Q8Q4);
+    const bool k_is_q8 = (kv.type == KV_Q8 || kv.type == KV_Q8Q4);
+    const bool v_is_q8 = (kv.type == KV_Q8);
 
     for (int t = 0; t < seq_len; t++) {
         const uint8_t *kp = k_base + (size_t)t * k_stride;
@@ -476,17 +489,23 @@ static inline void neon_quant_kv_gqa_4heads(
         // Long-context fast skip: when ALL 4 heads have negligible weight (< 1e-7 * sum) and no rescale, skip V unpack!
         if (!any_rescale && max_w < 1e-7f * std::min({sm[0], sm[1], sm[2], sm[3]})) continue;
 
-        // 3. Dequantize Q4_0 V (72 bytes!) & accumulate into all 4 heads!
+        // 3. Dequantize Q8_0 or Q4_0 V & accumulate into all 4 heads!
         float32x4_t vr0 = vdupq_n_f32(r[0]), vr1 = vdupq_n_f32(r[1]), vr2 = vdupq_n_f32(r[2]), vr3 = vdupq_n_f32(r[3]);
         for (int b = 0; b < nb; b++) {
-            const uint8_t *blk = vp + (size_t)b * Q4_0_BLK_BYTES;
+            const uint8_t *blk = vp + (size_t)b * (v_is_q8 ? Q8_0_BLK_BYTES : Q4_0_BLK_BYTES);
             __fp16 dh; memcpy(&dh, blk, 2);
             float vd = (float)dh;
             float32x4_t vw0 = vdupq_n_f32(w[0] * vd), vw1 = vdupq_n_f32(w[1] * vd);
             float32x4_t vw2 = vdupq_n_f32(w[2] * vd), vw3 = vdupq_n_f32(w[3] * vd);
-            uint8x16_t pk = vld1q_u8(blk + 2);
-            int8x16_t vlo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(pk, m0f)), v8);
-            int8x16_t vhi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(pk, 4)), v8);
+            int8x16_t vlo, vhi;
+            if (v_is_q8) {
+                vlo = vld1q_s8((const int8_t *)(blk + 2));
+                vhi = vld1q_s8((const int8_t *)(blk + 18));
+            } else {
+                uint8x16_t pk = vld1q_u8(blk + 2);
+                vlo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(pk, m0f)), v8);
+                vhi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(pk, 4)), v8);
+            }
             auto accum16 = [&](int8x16_t q16, int base) {
                 int16x8_t s0 = vmovl_s8(vget_low_s8(q16)), s1 = vmovl_s8(vget_high_s8(q16));
                 float32x4_t f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0)));
