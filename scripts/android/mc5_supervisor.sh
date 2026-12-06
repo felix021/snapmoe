@@ -25,8 +25,10 @@ while [ ! -f "$STOPFLAG" ]; do
     MODEL=/data/adb/mc5/models/minicpm5_v2_q25.mc5
     HOST=127.0.0.1
     PORT=18080
-    CTX=131072
+        CTX=131072
     KV_TYPE=q8q4
+    KV_SLOTS=4
+    KV_MAX_MB=1536
     RAM_MB=2800
     THREADS=6
     SPEC=ngram
@@ -55,7 +57,7 @@ while [ ! -f "$STOPFLAG" ]; do
     "$D/bin/mc5_hybrid" \
         -m "$MODEL" \
         --serve --host "$HOST" --port "$PORT" --model-name "$MODEL_NAME" \
-        --no-gpu --threads "$THREADS" --ram-mb "$RAM_MB" -c "$CTX" --kv-type "$KV_TYPE" \
+        --no-gpu --threads "$THREADS" --ram-mb "$RAM_MB" -c "$CTX" --kv-type "$KV_TYPE" --kv-slots "$KV_SLOTS" --kv-max-mb "$KV_MAX_MB" \
         --spec "$SPEC" --draft-k "$DRAFT_K" --exp-mass "$EXP_MASS" --idle-unload "$IDLE_UNLOAD" &
     CHILD=$!
     echo "$CHILD" > "$PIDFILE"

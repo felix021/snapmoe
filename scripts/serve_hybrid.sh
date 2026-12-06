@@ -13,6 +13,9 @@ HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-18080}"
 CTX="${CTX:-131072}"
 KV_TYPE="${KV_TYPE:-q8q4}"
+KV_SLOTS="${KV_SLOTS:-4}"
+KV_MAX_MB="${KV_MAX_MB:-1536}"
+IDLE_UNLOAD="${IDLE_UNLOAD:-180}"
 RAM_MB="${RAM_MB:-2800}"
 THREADS="${THREADS:-6}"
 SPEC="${SPEC:-ngram}"
@@ -25,9 +28,12 @@ while [[ $# -gt 0 ]]; do
     --model|-m) MODEL_PATH="$2"; shift 2 ;;
     --host)     HOST="$2"; shift 2 ;;
     --port)     PORT="$2"; shift 2 ;;
-    --ctx|-c)   CTX="$2"; shift 2 ;;
-    --kv-type)  KV_TYPE="$2"; shift 2 ;;
-    --ram-mb)   RAM_MB="$2"; shift 2 ;;
+    --ctx|-c)      CTX="$2"; shift 2 ;;
+    --kv-type)     KV_TYPE="$2"; shift 2 ;;
+    --kv-slots)    KV_SLOTS="$2"; shift 2 ;;
+    --kv-max-mb)   KV_MAX_MB="$2"; shift 2 ;;
+    --idle-unload) IDLE_UNLOAD="$2"; shift 2 ;;
+    --ram-mb)      RAM_MB="$2"; shift 2 ;;
     --threads)  THREADS="$2"; shift 2 ;;
     --spec)     SPEC="$2"; shift 2 ;;
     --draft-k)  DRAFT_K="$2"; shift 2 ;;
@@ -50,5 +56,5 @@ exec $ADB shell "su -c 'cd ${DEV_DIR} && \
   ./bin/mc5_hybrid \
     -m ${MODEL_PATH} \
     --serve --host ${HOST} --port ${PORT} \
-    --no-gpu --threads ${THREADS} --ram-mb ${RAM_MB} -c ${CTX} --kv-type ${KV_TYPE} \
-    --spec ${SPEC} --draft-k ${DRAFT_K} --exp-mass ${EXP_MASS} ${EXTRA_ARGS[*]:-}'"
+    --no-gpu --threads ${THREADS} --ram-mb ${RAM_MB} -c ${CTX} --kv-type ${KV_TYPE} --kv-slots ${KV_SLOTS} --kv-max-mb ${KV_MAX_MB} \
+    --spec ${SPEC} --draft-k ${DRAFT_K} --exp-mass ${EXP_MASS} --idle-unload ${IDLE_UNLOAD} ${EXTRA_ARGS[*]:-}'"

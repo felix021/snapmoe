@@ -366,7 +366,56 @@ static inline std::string build_tool_defs_block(const std::vector<Value> &tools_
     return td;
 }
 
+static inline bool is_volatile_sys_line(const std::string &line) {
+    return line.find("Current time:") != std::string::npos ||
+           line.find("current local time is:") != std::string::npos ||
+           line.find("Today's date is") != std::string::npos ||
+           line.find("currentDate") != std::string::npos;
+}
+
+static inline bool is_volatile_sys_block(const std::string &s) {
+    return s.find("<system-reminder>") != std::string::npos ||
+           s.find("gitStatus") != std::string::npos ||
+           s.find("Current time:") != std::string::npos ||
+           s.find("current local time is:") != std::string::npos ||
+           s.find("Today's date is") != std::string::npos ||
+           s.find("currentDate") != std::string::npos;
+}
+
+// Strip rotating billing headers (e.g. Claude Code's `x-anthropic-billing-header: ... cch=XXXXX;`)
+// and optionally split volatile per-turn lines into `deferred_out` so the static KV prefix stays 100% intact!
+static inline std::string normalize_sys_text(const std::string &in, std::string &deferred_out, bool allow_defer) {
+    std::string out;
+    size_t pos = 0;
+    while (pos < in.size()) {
+        size_t nl = in.find('\n', pos);
+        size_t end = (nl == std::string::npos) ? in.size() : nl;
+        std::string line = in.substr(pos, end - pos);
+        std::string tline = trim_ws(line);
+        // Drop Claude Code billing header completely (local engine never needs billing hash!)
+        if (tline.rfind("x-anthropic-billing-header:", 0) == 0) {
+            pos = (nl == std::string::npos) ? in.size() : nl + 1;
+            continue;
+        }
+        if (allow_defer && is_volatile_sys_line(tline)) {
+            if (!deferred_out.empty()) deferred_out.push_back('\n');
+            deferred_out += line;
+            pos = (nl == std::string::npos) ? in.size() : nl + 1;
+            continue;
+        }
+        if (!out.empty()) out.push_back('\n');
+        out += line;
+        pos = (nl == std::string::npos) ? in.size() : nl + 1;
+    }
+    return trim_ws(out);
+}
+
 // Convert OpenAI or Anthropic request JSON into native MiniCPM5 prompt string
+// Static-first layout maximizes KV prefix reuse across Claude Code / Pi Agent turns:
+//   1. Deterministically sorted <tools> first (15K-20K static tokens)
+//   2. Static system blocks (billing headers stripped; Anthropic cache_control blocks prioritized)
+//   3. Conversation history messages[0..N-2]
+//   4. Volatile/dynamic system reminders deferred to the latest user turn so 0..N-2 stays bit-for-bit cached!
 static inline std::string build_minicpm5_prompt(const Value &req, bool is_anthropic, bool default_thinking) {
     bool enable_thinking = default_thinking;
     if (const Value *th = req.get("thinking")) {
@@ -377,7 +426,7 @@ static inline std::string build_minicpm5_prompt(const Value &req, bool is_anthro
         if (et->is_bool()) enable_thinking = et->b;
     }
 
-    // 1. Collect tools in OpenAI format
+    // 1. Collect tools in OpenAI format and sort deterministically by function name
     std::vector<Value> tools_openai;
     if (const Value *tv = req.get("tools"); tv && tv->is_arr()) {
         for (const auto &t : tv->a) {
@@ -397,33 +446,68 @@ static inline std::string build_minicpm5_prompt(const Value &req, bool is_anthro
             }
         }
     }
+    std::stable_sort(tools_openai.begin(), tools_openai.end(), [](const Value &a, const Value &b) {
+        const Value *fa = a.get("function"), *fb = b.get("function");
+        return (fa ? fa->get_str("name") : "") < (fb ? fb->get_str("name") : "");
+    });
     std::string tool_defs = build_tool_defs_block(tools_openai);
 
-    // 2. Collect system prompt
-    std::string sys_text;
-    if (is_anthropic) {
-        sys_text = extract_text_content(req.get("system"));
-    }
     const Value *msgs = req.get("messages");
+    int last_user_idx = -1;
+    if (msgs && msgs->is_arr()) {
+        for (int i = (int)msgs->a.size() - 1; i >= 0; i--) {
+            if (msgs->a[i].get_str("role") == "user") { last_user_idx = i; break; }
+        }
+    }
+    bool can_defer = (last_user_idx >= 0);
+
+    // 2. Collect system prompt with billing-header stripping & cache_control-aware static/dynamic split
+    std::string static_sys, deferred_sys;
+    if (is_anthropic) {
+        const Value *sv = req.get("system");
+        if (sv && sv->is_arr()) {
+            bool any_cached = false;
+            for (const auto &b : sv->a) if (b.is_obj() && b.get("cache_control")) { any_cached = true; break; }
+            for (const auto &b : sv->a) {
+                std::string raw = b.is_str() ? b.s : (b.is_obj() ? b.get_str("text") : "");
+                if (raw.empty()) continue;
+                bool has_cc = (b.is_obj() && b.get("cache_control") != nullptr);
+                std::string cleaned = normalize_sys_text(raw, deferred_sys, can_defer);
+                if (cleaned.empty()) continue;
+                // Defer uncached volatile blocks when static cached blocks exist (keeps 20K+ prefix + history cached!)
+                if (can_defer && !has_cc && (any_cached || is_volatile_sys_block(cleaned))) {
+                    if (!deferred_sys.empty()) deferred_sys += "\n\n";
+                    deferred_sys += cleaned;
+                } else {
+                    if (!static_sys.empty()) static_sys += "\n\n";
+                    static_sys += cleaned;
+                }
+            }
+        } else if (sv) {
+            static_sys = normalize_sys_text(extract_text_content(sv), deferred_sys, can_defer);
+        }
+    }
     size_t start_idx = 0;
     if (!is_anthropic && msgs && msgs->is_arr() && !msgs->a.empty()) {
         std::string r0 = msgs->a[0].get_str("role");
         if (r0 == "system" || r0 == "developer") {
-            sys_text = extract_text_content(msgs->a[0].get("content"));
+            static_sys = normalize_sys_text(extract_text_content(msgs->a[0].get("content")), deferred_sys, can_defer);
             start_idx = 1;
         }
     }
 
+    // Static-first <system>: sorted tool_defs FIRST, then static_sys!
     std::string prompt;
-    if (!tool_defs.empty() || !sys_text.empty()) {
+    if (!tool_defs.empty() || !static_sys.empty()) {
         prompt += "<|im_start|>system\n";
-        if (!sys_text.empty() && !tool_defs.empty()) prompt += sys_text + "\n\n" + tool_defs;
-        else if (!sys_text.empty()) prompt += sys_text;
-        else prompt += tool_defs;
+        if (!tool_defs.empty() && !static_sys.empty()) prompt += tool_defs + "\n\n" + static_sys;
+        else if (!tool_defs.empty()) prompt += tool_defs;
+        else prompt += static_sys;
+        if (!can_defer && !deferred_sys.empty()) prompt += "\n\n" + deferred_sys;
         prompt += "<|im_end|>\n";
     }
 
-    // 3. Emit messages
+    // 3. Emit messages (attach deferred dynamic system context to the latest user turn!)
     if (msgs && msgs->is_arr()) {
         for (size_t i = start_idx; i < msgs->a.size(); i++) {
             const Value &m = msgs->a[i];
@@ -431,11 +515,12 @@ static inline std::string build_minicpm5_prompt(const Value &req, bool is_anthro
             const Value *cv = m.get("content");
 
             if (role == "system" || role == "developer") {
-                prompt += "<|im_start|>system\n" + extract_text_content(cv) + "<|im_end|>\n";
+                std::string s_extra;
+                std::string s_clean = normalize_sys_text(extract_text_content(cv), s_extra, false);
+                if (!s_clean.empty()) prompt += "<|im_start|>system\n" + s_clean + "<|im_end|>\n";
             } else if (role == "user") {
-                // Anthropic user messages may contain tool_result blocks + text blocks
+                std::string body;
                 if (cv && cv->is_arr()) {
-                    std::string body;
                     for (const auto &blk : cv->a) {
                         if (blk.is_str()) { body += blk.s; continue; }
                         if (!blk.is_obj()) continue;
@@ -449,10 +534,14 @@ static inline std::string build_minicpm5_prompt(const Value &req, bool is_anthro
                             body += blk.get_str("text");
                         }
                     }
-                    prompt += "<|im_start|>user\n" + body + "<|im_end|>\n";
                 } else {
-                    prompt += "<|im_start|>user\n" + extract_text_content(cv) + "<|im_end|>\n";
+                    body = extract_text_content(cv);
                 }
+                if ((int)i == last_user_idx && !deferred_sys.empty()) {
+                    if (!body.empty() && body.back() != '\n') body.push_back('\n');
+                    body += "<system-reminder>\n" + deferred_sys + "\n</system-reminder>";
+                }
+                prompt += "<|im_start|>user\n" + body + "<|im_end|>\n";
             } else if (role == "tool") {
                 // OpenAI tool role: wrap consecutive tool messages in <|im_start|>user ... <|im_end|>
                 bool prev_tool = (i > start_idx && msgs->a[i - 1].get_str("role") == "tool");
@@ -842,7 +931,6 @@ static void run_http_server(
     if (sit != eng.tok.tok2id.end()) stop_tok = sit->second;
     auto is_stop_tok = [&](int t) { return t == (int)eng.hdr.eos_token_id || (stop_tok >= 0 && t == stop_tok); };
 
-    std::vector<int> kv_tokens;
     uint64_t rng = (uint64_t)time(nullptr) ^ 0x9E3779B97F4A7C15ULL;
     uint64_t req_counter = 0;
     double last_active_s = srv_now_s();
@@ -854,7 +942,6 @@ static void run_http_server(
             if (pr == 0) {
                 if ((srv_now_s() - last_active_s) >= (double)idle_unload_sec) {
                     eng.unload();
-                    kv_tokens.clear();
                 }
                 continue;
             }
@@ -877,6 +964,9 @@ static void run_http_server(
             r.set("status", Value::make_str("ok"));
             r.set("model", Value::make_str(model_name));
             r.set("loaded", Value::make_bool(eng.is_loaded()));
+            r.set("kv_slots", Value::make_num((double)eng.kv_slot_count()));
+            r.set("kv_used_mb", Value::make_num(round(eng.kv_used_mb() * 10.0) / 10.0));
+            r.set("kv_max_mb", Value::make_num(round(eng.kv_max_pool_mb())));
             send_http_json(cfd, 200, "OK", mc5_json::dump(r));
             close(cfd); continue;
         }
@@ -943,23 +1033,20 @@ static void run_http_server(
         int max_p = eng.max_ctx - 32;
         if ((int)tokens.size() > max_p) {
             tokens.erase(tokens.begin() + 1, tokens.begin() + 1 + ((int)tokens.size() - max_p));
-            kv_tokens.clear();
         }
         max_tokens = std::min(max_tokens, std::max(1, eng.max_ctx - (int)tokens.size() - 2));
 
         // Ensure weights & HTP0 NPU are loaded (transparently wakes up from zero-power idle standby!)
         if (!eng.is_loaded()) {
             eng.ensure_loaded();
-            kv_tokens.clear();
         }
         last_active_s = srv_now_s();
 
-        // Compute KV-cache prefix reuse!
-        int common = 0;
-        int max_common = std::min((int)kv_tokens.size(), (int)tokens.size() - 1);
-        while (common < max_common && kv_tokens[common] == tokens[common]) common++;
-        // If session shrank significantly (e.g. new chat after long 32K+ session), reclaim unused KV pages immediately!
-        if ((int)kv_tokens.size() > common + 2048) eng.release_kv_from(common);
+        // Select best prefix-matching KV slot (dynamically allocates on-demand up to kv_max_slots & kv_max_mb!)
+        auto slot_sel = eng.select_kv_slot(tokens);
+        int slot_idx = slot_sel.first;
+        int common = slot_sel.second;
+        std::vector<int> &kv_tokens = eng.active_kv_tokens();
 
         struct timespec ts0, ts1, ts2;
         clock_gettime(CLOCK_MONOTONIC, &ts0);
@@ -1192,8 +1279,9 @@ static void run_http_server(
         bool has_tc = !parsed.tool_calls.empty();
 
         last_active_s = srv_now_s();
-        printf("[http] %s %s | in=%zu (reuse=%d, pp=%d @ %.1f t/s) | out=%d @ %.1f t/s | tools=%zu%s%s\n",
-               req.method.c_str(), req.path.c_str(), tokens.size(), common, n_prefill,
+        printf("[http] %s %s | slot=%d/%d kv=%.1f/%.0fMB | in=%zu (reuse=%d, pp=%d @ %.1f t/s) | out=%d @ %.1f t/s | tools=%zu%s%s\n",
+               req.method.c_str(), req.path.c_str(), slot_idx, eng.kv_slot_count(), eng.kv_used_mb(), eng.kv_max_pool_mb(),
+               tokens.size(), common, n_prefill,
                n_prefill / std::max(1e-6, pp_s), gen_toks, std::max(1, gen_toks - 1) / std::max(1e-6, dec_s),
                parsed.tool_calls.size(),
                rep_loop_period ? " [REP-LOOP-STOP]" : "",

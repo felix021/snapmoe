@@ -490,7 +490,9 @@ struct Mc5HybridEngine {
     int max_ctx = 4096;
     int max_batch = 3072;
     mc5_kv::KvType kv_type = mc5_kv::KV_Q8Q4;
-    mc5_kv::KvCache kv;
+    int kv_max_slots = 4;
+    int kv_max_mb = 1536;
+    mc5_kv::KvSlotPool kv_pool;
 
     void ensure_rope(int need_ctx) {
         if (need_ctx <= rope_len) return;
@@ -509,8 +511,13 @@ struct Mc5HybridEngine {
         rope_len = new_len;
     }
 
-    // Reclaim physical KV RAM from `keep_pos` to `max_ctx` (returns pages to Android immediately on reset!)
-    void release_kv_from(int keep_pos) const { kv.release_from(keep_pos); }
+    // Dynamic multi-slot KV interface used by mc5_server.h
+    std::pair<int, int> select_kv_slot(const std::vector<int> &new_tokens) { return kv_pool.select_slot(new_tokens); }
+    std::vector<int> &active_kv_tokens() { return kv_pool.active_tokens(); }
+    int kv_slot_count() const { return kv_pool.num_slots(); }
+    double kv_used_mb() const { return (double)kv_pool.total_committed_bytes() / (1024.0 * 1024.0); }
+    double kv_max_pool_mb() const { return kv_pool.max_pool_mb(); }
+    void release_kv_from(int keep_pos) { if (kv_pool.num_slots() > 0) kv_pool.active_kv().release_from(keep_pos); }
 
     // Safe chunk size for long contexts (keeps HTP0 attention mask Mt <= 64 MB all the way to 128K!)
     int safe_prefill_chunk(int off, int rem) const {
@@ -569,7 +576,7 @@ struct Mc5HybridEngine {
         if (!loaded) return;
         gpu_worker.shutdown();
         htp.shutdown();
-        kv.destroy();
+        kv_pool.destroy();
         std::vector<uint8_t>().swap(ram_experts);
         std::vector<float>().swap(host_fp32_params);
         std::vector<float>().swap(rope_cos);
@@ -767,7 +774,7 @@ struct Mc5HybridEngine {
         rope_len = 0;
         ensure_rope(std::min(max_ctx, 16384));
 
-        kv.init(kv_type, (int)hdr.n_layers, max_ctx, (int)hdr.n_kv_heads, (int)hdr.head_dim);
+        kv_pool.configure(kv_type, (int)hdr.n_layers, max_ctx, (int)hdr.n_kv_heads, (int)hdr.head_dim, kv_max_slots, kv_max_mb);
 
         int B = max_batch;
         int bpad = (B + 31) / 32 * 32;
@@ -799,9 +806,9 @@ struct Mc5HybridEngine {
         if (use_gpu) gpu_scratch.init(128, B, (int)hdr.n_embd, (int)hdr.n_ff_exp);
 
         loaded = true;
-        printf("[mc5-v5-hybrid] Ready! NPU=Hexagon-v81-HMX | GPU=%s | CPU=%dT | KV=%s(lazy, max=%.1fMB @ %dK, %.2fKB/tok) | VmRSS=%zuMB\n",
+        printf("[mc5-v5-hybrid] Ready! NPU=Hexagon-v81-HMX | GPU=%s | CPU=%dT | KV=%s(lazy, slots=1..%d, cap=%dMB @ %dK, %.2fKB/tok) | VmRSS=%zuMB\n",
                use_gpu ? "Adreno-840-OpenCL" : "OFF", n_threads,
-               mc5_kv::kv_type_name(kv_type), kv.max_capacity_mb(), max_ctx / 1024, kv.kb_per_token(), get_vm_rss_mb());
+               mc5_kv::kv_type_name(kv_type), kv_max_slots, kv_max_mb, max_ctx / 1024, kv_pool.kb_per_token(), get_vm_rss_mb());
     }
 
     // Parallel RHT copy: dst = RHT(src) (required before HTP0 Q4_0 matmul on QuaRot weights!)
@@ -904,6 +911,7 @@ struct Mc5HybridEngine {
             //   - Verify (4<=B<=16, total_seq>=256): QKVG + HTP0 FlashAttn (NO RHT_4096) + Attn_O
             //   - Decode (B<4): QKVG + Direct Quantized NEON SDOT GQA (Q8_0/Q4_0/F16) + Attn_O
             ensure_rope(pos0 + B);
+            auto &kv = kv_pool.active_kv();
             int E = hdr.n_experts;
             int pref_n_npu = use_gpu ? std::min(E, std::max(1, (int)(E * npu_moe_frac))) : E;
 
@@ -1438,7 +1446,7 @@ int main(int argc, char **argv) {
         fprintf(stderr,
             "Usage: %s -m <model.mc5> [options]\n"
             "  Inference : [-p <prompt>|-f <file>] [-n 48] [-c 2048] [--chat] [--bench-pp N]\n"
-            "  Serving   : --serve [--host 127.0.0.1] [--port 18080] [--model-name minicpm5-15b-a2.5b] [--idle-unload 180]\n"
+            "  Serving   : --serve [--host 127.0.0.1] [--port 18080] [--model-name minicpm5-15b-a2.5b] [--idle-unload 180] [--kv-slots 4] [--kv-max-mb 1536]\n"
             "  Hybrid    : [--htp-lib ./lib] [--npu-frac 0.85] [--dec-dev gpu|npu-gpu|cpu] [--no-gpu] [--threads 4] [--kv-type q8q4|q4|f16]\n"
             "  SpecDecode: [--spec none|ngram|self|bench-verify] [--draft-k 5] [--draft-topk 2] [--draft-skip 2]\n",
             argv[0]);
@@ -1446,7 +1454,7 @@ int main(int argc, char **argv) {
     }
     const char *model_path = nullptr, *prompt_file = nullptr, *htp_lib = "./lib";
     std::string prompt = "Hello", host = "127.0.0.1", model_name = "minicpm5-15b-a2.5b", spec_mode = "none", dec_dev = "gpu", kv_type_str = "q8q4";
-    int n_gen = 48, ctx_len = 0, topk = -1, cache_slots = 0, pin_layers = -1, ram_mb = 3450, n_threads = 4, draft_k = 5, draft_topk = 2, draft_skip = 0, bench_pp = 0, port = 18080, idle_unload = 0;
+    int n_gen = 48, ctx_len = 0, topk = -1, cache_slots = 0, pin_layers = -1, ram_mb = 3450, n_threads = 4, draft_k = 5, draft_topk = 2, draft_skip = 0, bench_pp = 0, port = 18080, idle_unload = 0, kv_slots = 4, kv_max_mb = 1536;
     float exp_mass = 1.0f, npu_frac = 0.85f;
     bool use_chat = false, preload = true, warmup_run = false, serve_mode = false, default_thinking = false, use_gpu = true;
 
@@ -1479,6 +1487,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--port") == 0 && i+1<argc) port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--model-name") == 0 && i+1<argc) model_name = argv[++i];
         else if (strcmp(argv[i], "--kv-type") == 0 && i+1<argc) kv_type_str = argv[++i];
+        else if (strcmp(argv[i], "--kv-slots") == 0 && i+1<argc) kv_slots = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--kv-max-mb") == 0 && i+1<argc) kv_max_mb = atoi(argv[++i]);
         else if (strcmp(argv[i], "--idle-unload") == 0 && i+1<argc) idle_unload = atoi(argv[++i]);
         else if (strcmp(argv[i], "--thinking") == 0) default_thinking = true;
     }
@@ -1494,6 +1504,8 @@ int main(int argc, char **argv) {
     eng.pin_layers = pin_layers;
     eng.ram_mb_budget = ram_mb;
     eng.kv_type = mc5_kv::parse_kv_type(kv_type_str.c_str());
+    eng.kv_max_slots = kv_slots;
+    eng.kv_max_mb = kv_max_mb;
     eng.load(model_path, htp_lib, ctx_len, cache_slots, n_threads, preload, use_gpu);
     if (topk > 0) eng.active_topk = topk;
     eng.exp_mass_thresh = exp_mass;

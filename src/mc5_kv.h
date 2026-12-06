@@ -21,6 +21,9 @@
 #include <cmath>
 #include <cstdio>
 #include <algorithm>
+#include <memory>
+#include <vector>
+#include <utility>
 #include <sys/mman.h>
 #include <arm_neon.h>
 
@@ -510,5 +513,147 @@ static inline void neon_quant_kv_gqa_4heads(
         for (int i = 0; i < HD; i++) op[i] = (acc[g][i] * inv_s) / (1.0f + expf(-gp[i]));
     }
 }
+
+// ============================================================================
+// Dynamic On-Demand Multi-Slot KV Pool with Total Physical Memory Cap!
+//   - Starts with 1 lazy mmap slot (0 MB physical RAM until written).
+//   - Allocates extra slots on-demand up to `max_slots` (prevents auxiliary
+//     300-token title/haiku requests from evicting a 28K main session KV!).
+//   - Enforces a hard total physical KV cap (`max_bytes`) via LRU eviction
+//     with immediate madvise(MADV_DONTNEED) page reclamation.
+// ============================================================================
+struct KvSlot {
+    KvCache kv;
+    std::vector<int> tokens;
+    uint64_t last_used = 0;
+
+    size_t committed_bytes() const {
+        return tokens.size() * (size_t)kv.n_layers * (kv.k_tok_b + kv.v_tok_b);
+    }
+    void clear() {
+        kv.release_from(0);
+        tokens.clear();
+        last_used = 0;
+    }
+};
+
+struct KvSlotPool {
+    KvType type = KV_Q8Q4;
+    int n_layers = 0, max_ctx = 0, Hkv = 2, HD = 128;
+    int max_slots = 4;
+    size_t max_bytes = 1536ULL * 1024ULL * 1024ULL;
+    uint64_t use_clock = 0;
+    int active_idx = 0;
+    std::vector<std::unique_ptr<KvSlot>> slots;
+
+    void configure(KvType t, int nl, int mctx, int hkv, int hd, int mslots, int max_mb) {
+        destroy();
+        type = t; n_layers = nl; max_ctx = mctx; Hkv = hkv; HD = hd;
+        max_slots = std::max(1, std::min(16, mslots));
+        max_bytes = (max_mb > 0) ? ((size_t)max_mb * 1024ULL * 1024ULL) : (4096ULL * 1024ULL * 1024ULL);
+        alloc_slot();
+        active_idx = 0;
+    }
+
+    int alloc_slot() {
+        auto s = std::make_unique<KvSlot>();
+        s->kv.init(type, n_layers, max_ctx, Hkv, HD);
+        slots.push_back(std::move(s));
+        return (int)slots.size() - 1;
+    }
+
+    void destroy() {
+        slots.clear();
+        active_idx = 0;
+        use_clock = 0;
+    }
+
+    KvCache &active_kv() { return slots[active_idx]->kv; }
+    const KvCache &active_kv() const { return slots[active_idx]->kv; }
+    std::vector<int> &active_tokens() { return slots[active_idx]->tokens; }
+    int num_slots() const { return (int)slots.size(); }
+    double kb_per_token() const { return slots.empty() ? 0.0 : slots[0]->kv.kb_per_token(); }
+    double max_pool_mb() const { return (double)max_bytes / (1024.0 * 1024.0); }
+
+    size_t total_committed_bytes() const {
+        size_t sum = 0;
+        for (const auto &s : slots) sum += s->committed_bytes();
+        return sum;
+    }
+
+    // Pick best prefix-matching slot, allocate new slot on-demand (up to max_slots),
+    // and enforce total physical KV budget (max_bytes) via LRU eviction!
+    std::pair<int, int> select_slot(const std::vector<int> &new_tokens) {
+        if (slots.empty()) alloc_slot();
+        int n_new = (int)new_tokens.size();
+        int best_idx = -1, best_lcp = -1;
+        int empty_idx = -1;
+
+        for (int i = 0; i < (int)slots.size(); i++) {
+            const auto &st = slots[i]->tokens;
+            if (st.empty()) {
+                if (empty_idx < 0) empty_idx = i;
+                continue;
+            }
+            int lim = std::min((int)st.size(), std::max(0, n_new - 1));
+            int c = 0;
+            while (c < lim && st[c] == new_tokens[c]) c++;
+            if (c > best_lcp) { best_lcp = c; best_idx = i; }
+        }
+
+        // Reuse existing slot only if meaningful prefix match (protect large session slots from unrelated small requests!)
+        bool good_match = (best_idx >= 0) && (
+            best_lcp >= 64 ||
+            (best_lcp >= std::max(8, n_new / 2)) ||
+            (best_lcp > 0 && slots[best_idx]->tokens.size() <= 512 && n_new <= 512)
+        );
+
+        int chosen = -1, common = 0;
+        if (good_match) {
+            chosen = best_idx;
+            common = best_lcp;
+        } else if (empty_idx >= 0) {
+            chosen = empty_idx;
+            common = 0;
+        } else if ((int)slots.size() < max_slots) {
+            chosen = alloc_slot();
+            common = 0;
+        } else {
+            int lru_idx = 0;
+            for (int i = 1; i < (int)slots.size(); i++)
+                if (slots[i]->last_used < slots[lru_idx]->last_used) lru_idx = i;
+            chosen = lru_idx;
+            common = 0;
+        }
+
+        // Reclaim stale tail on chosen slot if it diverged/shrank
+        if (common == 0 || (int)slots[chosen]->tokens.size() > common + 256) {
+            slots[chosen]->kv.release_from(common);
+        }
+
+        // Enforce hard total physical KV cap (`max_bytes`) by evicting LRU non-active slots
+        size_t bpt = (size_t)n_layers * (slots[chosen]->kv.k_tok_b + slots[chosen]->kv.v_tok_b);
+        size_t chosen_proj = (size_t)n_new * bpt;
+        while (true) {
+            size_t other_b = 0;
+            int evict_idx = -1;
+            for (int i = 0; i < (int)slots.size(); i++) {
+                if (i == chosen || slots[i]->tokens.empty()) continue;
+                other_b += slots[i]->committed_bytes();
+                if (evict_idx < 0 || slots[i]->last_used < slots[evict_idx]->last_used) evict_idx = i;
+            }
+            if (other_b + chosen_proj <= max_bytes || evict_idx < 0) break;
+            printf("[mc5-kv] Pool cap %.0fMB reached -> evicting LRU slot %d (%zu tok, %.1fMB)\n",
+                   max_pool_mb(), evict_idx, slots[evict_idx]->tokens.size(),
+                   slots[evict_idx]->committed_bytes() / (1024.0 * 1024.0));
+            fflush(stdout);
+            slots[evict_idx]->clear();
+        }
+
+        active_idx = chosen;
+        slots[chosen]->last_used = ++use_clock;
+        return {chosen, common};
+    }
+};
 
 } // namespace mc5_kv

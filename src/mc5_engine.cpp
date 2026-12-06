@@ -477,9 +477,19 @@ struct Mc5Engine {
 
     int max_ctx = 1024;
     int max_batch = 512;
+    std::vector<int> single_kv_tokens;
     bool is_loaded() const { return true; }
     void ensure_loaded() {}
     void unload() {}
+    std::pair<int, int> select_kv_slot(const std::vector<int> &new_tokens) {
+        int lim = std::min((int)single_kv_tokens.size(), std::max(0, (int)new_tokens.size() - 1));
+        int c = 0; while (c < lim && single_kv_tokens[c] == new_tokens[c]) c++;
+        return {0, c};
+    }
+    std::vector<int> &active_kv_tokens() { return single_kv_tokens; }
+    int kv_slot_count() const { return 1; }
+    double kv_used_mb() const { return (double)single_kv_tokens.size() * 28.0 / 1024.0; }
+    double kv_max_pool_mb() const { return (double)max_ctx * 28.0 / 1024.0; }
     void release_kv_from(int) const {}
     int safe_prefill_chunk(int, int rem) const { return std::min(max_batch, rem); }
     std::vector<__fp16> k_cache, v_cache;

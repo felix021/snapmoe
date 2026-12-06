@@ -31,7 +31,8 @@ SnapMoE 是一个轻量、零框架臃肿的独立 C++17 推理引擎，探索�
 - **自适应投机解码**：
   - 内置自适应 N-gram 投机解码（`--spec ngram --draft-k 15`，代码改写实测最高 **80.0 tok/s** CLI / **62.4 tok/s** HTTP SSE）与 Self-Speculative 剪枝草稿（`--spec self`）。
 - **零依赖 OpenAI & Anthropic 兼容 HTTP/SSE 服务**：
-  - 支持 `/v1/chat/completions`、`/v1/messages`、`/v1/messages/count_tokens`、`/v1/models`、`/models`、`/health`，内置 MiniCPM5 原生 XML→JSON `tool_use` / `tool_result` 解析与多轮 KV 前缀复用。
+  - 支持 `/v1/chat/completions`、`/v1/messages`、`/v1/messages/count_tokens`、`/v1/models`、`/models`、`/health`，内置 MiniCPM5 原生 XML→JSON `tool_use` / `tool_result` 解析。
+  - **动态按需 KV 槽位池（`--kv-slots 4`，`--kv-max-mb 1536`）+ 静态优先 Prompt 规范化**：自动剥离 Claude Code 每轮变化的 `x-anthropic-billing-header`（`cch=` 哈希）、确定性排序并置顶 `<tools>`、按 Anthropic `cache_control` 将动态提醒下沉至最新 `user` 消息，并将辅助短请求（如标题生成/探活）自动隔离到按需新建的懒分配槽位，实测将多轮 KV 前缀复用率从 `0.1%` 提升至 **`95.7%`**，超出总内存上限时自动 LRU 淘汰回收。
 - **附带纯 CPU ARMv9 SME2 参考引擎**：
   - `src/mc5_engine.cpp`（编译产物仅 ~380 KB 单文件），无需 Hexagon NPU 库即可在 ARMv9 Linux 环境独立运行。
 

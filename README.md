@@ -32,7 +32,8 @@ SnapMoE is a lightweight, standalone C++17 inference engine built for running sp
 - **Adaptive Speculative Decoding**:
   - Built-in adaptive N-gram (`--spec ngram --draft-k 15`, up to **80.0 tok/s** CLI / **62.4 tok/s** live HTTP SSE on code editing) and Self-Speculative layer/expert pruning (`--spec self`).
 - **Drop-In OpenAI & Anthropic HTTP/SSE Server**:
-  - Zero-dependency HTTP/1.1 + SSE server supporting `/v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/health`, native XML→JSON `tool_use` / `tool_result`, and multi-turn KV prefix cache reuse.
+  - Zero-dependency HTTP/1.1 + SSE server supporting `/v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/models`, `/health`, native XML→JSON `tool_use` / `tool_result`.
+  - **Dynamic On-Demand KV Slot Pool (`--kv-slots 4`, `--kv-max-mb 1536`) + Static-First Prompt Normalization**: Strips rotating `x-anthropic-billing-header` (`cch=`) hashes, deterministically sorts `<tools>` first, defers volatile uncached system reminders to the latest user turn, and isolates auxiliary short requests (e.g., title/safety checks) into on-demand lazy slots — lifting multi-turn KV prefix reuse from `0.1%` to **`95.7%`** under Claude Code / Pi Agent workloads with automatic LRU eviction under the configured total MB cap.
 - **Standalone Pure-CPU Reference Engine Included**:
   - `src/mc5_engine.cpp` (~380 KB single binary) runs on ARMv9 SME2 + I8MM + NEON without Hexagon NPU libraries.
 
