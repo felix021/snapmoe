@@ -77,6 +77,17 @@ Hidden target `SECRET_DEPLOY_TOKEN = "ORION-8492-DELTA"` placed at ~30% depth in
 | `q25h` (`gu=Q2, dn=Q4`) | 5.40 GB | Hallucinates author + infinite repetition loop | Unstable | Loops |
 | `q25` (`gu=Q2, dn=Q3`) | 4.80 GB | Infinite section repetition (`2.1 -> 2.2 -> ...`) | Hallucinated URL + loops | Loops |
 
+### `--ram-mb` Anti-Eviction Pinning Sweep on `Q4_ROW + Q8_0 KV` (Cold Page Cache, `threads=6`, `cpus=0-5`)
+
+| `--ram-mb` | Pinned MoE Layers | Cold Load | `B=2048` Prefill | Short Prompt TTFT (`17 tok`) | 256-tok Decode (`写个快排`) | `VmRSS` (Load → Decode) | Total Phys (+0.78 GB DSP) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`2800`** (Default) | `11/27` (`2.79 GB`) | `2.81 s` | `413.9 tok/s` (`4.95s`) | `1.57 s` | `17.58 tok/s` | `2.97 → 5.91 GB` | `~3.75 → 6.69 GB` |
+| **`4000`** (Sweet Spot) | `16/27` (`4.06 GB`) | `3.56 s` | **`493.1 tok/s`** (`4.15s`, +19%) | `1.09 s` | **`20.66 tok/s`** (+18%) | `4.18 → 6.38 GB` | `~4.96 → 7.16 GB` |
+| **`5000`** | `20/27` (`5.07 GB`) | `4.13 s` | `508.4 tok/s` (`4.03s`, +23%) | `0.93 s` | `21.35 tok/s` (+21%) | `5.14 → 6.66 GB` | `~5.92 → 7.44 GB` |
+| **`7000`** (Full 27/27L) | `27/27` (`6.85 GB`) | `5.33 s` | **`601.7 tok/s`** (`3.40s`, **+45%**) | **`0.57 s`** (**2.8× faster**) | **`22.46 tok/s`** (+28%) | `6.83 → 6.73 GB` | `~7.61 GB` (touches ~200 MB zRAM on 16 GB phone) |
+
+- **Takeaway**: `2800 MB` keeps standby/reload fast (`2.8s`) and avoids killing background Android apps; `4000 MB` delivers the largest jump per GB (`+19%` prefill / `+18%` decode, zero zRAM); `7000 MB` pins all 27/27 layers and hides 100% of CPU tile-repack behind HTP0 compute (`ovl=1.21s < htp=1.39s` → **`601.7 tok/s`** prefill, `0.57s` TTFT) at the cost of tighter RAM headroom on 16 GB devices.
+
 ### Live End-to-End Pi Agent & KV Prefix Reuse Telemetry (`q4`, `kv=q8`, `127.0.0.1:18080`)
 
 ```text

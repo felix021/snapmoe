@@ -45,7 +45,8 @@ All `mc5_hybrid` results measured on real hardware with **Prime cores `cpu6..7` 
 
 | Workload | Model / Config | Measured Speed | Memory (`VmRSS`) | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **Pi Agent Turn 1 (1.7K Sys + Tools)** | `q4` (Rec.), `--kv-type q8` | **353–389 tok/s** prefill | 2.97 GB | Coherent response, zero hallucination |
+| **Q4 Prefill (`B=2048`, Full Pin / 4G / 2.8G)** | `q4` (Rec.), `kv=q8` | **601.7 / 493.1 / 413.9 tok/s** | 6.83 / 4.18 / 2.97 GB | `27L / 16L / 11L` pinned; full pin hits `0.57s` TTFT & `22.5 tok/s` decode |
+| **Pi Agent Turn 1 (1.7K Sys + Tools)** | `q4`, `kv=q8`, `--ram-mb 2800` | **353–389 tok/s** prefill | 2.97 GB | Coherent response, zero hallucination |
 | **Pi Agent Turn 2 (Tool Calling, HTTP)** | `q4`, `q8` KV, `--spec ngram` | **3.04 s** total (`pp=18`) | 2.97 GB | **99.0% KV prefix hit** (`1730/1748`), valid `bash` tool call |
 | **Code Generation (1,023 tok, Quicksort)** | `q4`, `q8` KV, `--spec ngram` | **18.4 tok/s** | 2.97 GB base | 3 versions + complexity table, zero loops (+40% vs `q3`) |
 | **Code Edit (HTTP, 130 tok, cold cache)** | `q4`, `q8` KV, `--spec ngram` | **23.3 tok/s** | 2.94 GB base | Auto-reloaded from idle standby in **2.69 s** |

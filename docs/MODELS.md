@@ -84,7 +84,7 @@ All presets keep `token_embd` as demand-paged `Q8_ROW` (~0–5 MB RSS), all dens
 
 | Preset | Output Size | Expert Precision (`blk.1..27`) | Recommended `--ram-mb` | Best For |
 | :--- | :--- | :--- | :--- | :--- |
-| **`q4`** (Recommended) | **~7.4 GB** | All `Q4_ROW` + RHT (`cos=0.9941`) | `2800–3450` (pins 11–14L; rest streams from UFS) | **Real coding & agent tool calling** — zero loops, near-lossless vs `Q4_K_M`, fast `Q4_ROW` decode |
+| **`q4`** (Recommended) | **~7.4 GB** | All `Q4_ROW` + RHT (`cos=0.9941`) | `2800` (safe) / `4000` (fast) / `7000` (full 27L) | **Real coding & agent tool calling** — zero loops, near-lossless vs `Q4_K_M`, up to **601.7 t/s** prefill & **22.5 t/s** decode when fully pinned |
 | **`q3`** | **~5.7 GB** | All `Q3_ROW` + RHT (`cos=0.9797`) | `2800–3450` | Smaller disk/RAM footprint while avoiding 2-bit expert collapse |
 | **`q25h`** | **~5.4 GB** | `blk.1..3`: `Q4` / `blk.4..27`: `gu=Q2, dn=Q4` | `2800–3450` | Experimental (`gu=Q2` can still hallucinate/loop) |
 | **`q25`** | **~4.8 GB** | `blk.1..2`: `Q4` / `blk.3..27`: `gu=Q2, dn=Q3` | `2800–3450` | Legacy speed/RAM preset (`gu=Q2` prone to repetition loops on coding prompts) |
