@@ -14,7 +14,8 @@ SnapMoE is a lightweight, standalone C++17 inference engine built for running sp
   - **Cross-layer pipelined MoE** (`ggml_get_rows` on HTP0, overlapping previous chunk scatter and next chunk tile-repack behind HMX compute).
 - **Daily-Driver Friendly (手机日常无感常驻)**:
   - All worker threads strictly pinned to mid-cores **`cpu0..5`** — **Prime cores `cpu6..7` stay 100% FREE** for Android UI and foreground apps.
-  - **`0.0%` Idle CPU** (`BurstGuard` transitions immediately to `condvar` sleep after each request).
+  - **`0.0%` Idle CPU & Zero-Power Standby (`--idle-unload 180`)**: `BurstGuard` enters `condvar` sleep immediately after each request; after 3 minutes of inactivity the daemon unloads weights and closes the Hexagon HTP0 `burst` session (`VmRSS ≈ 40 MB`, `VmSwap = 0 MB`, `DSP = 0 MB`) while keeping `/health`, `/models`, and `/v1/messages/count_tokens` instant (`< 5 ms`), transparently auto-reloading in ~4.5s on the next chat request.
+  - **Runaway Thermal Protection**: Exact periodic repetition-loop breaker (`1–128` token cycles) and instant SSE client-disconnect abort prevent runaway 8,192-token generations from overheating the phone.
   - **`0%` GPU contention** (`--no-gpu` default keeps Adreno 840 idle at lowest clock; optional zero-dependency OpenCL backend included in `src/mc5_opencl.h`).
 - **128K Context on Mobile RAM (`Q8_0 K + Q4_0 V` / `Q4_0` Lazy `mmap` KV)**:
   - `mmap(MAP_ANONYMOUS)` lazy allocation = **0 MB KV physical RAM at startup** even with `--ctx 131072`.

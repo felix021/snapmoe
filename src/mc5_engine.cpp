@@ -477,6 +477,9 @@ struct Mc5Engine {
 
     int max_ctx = 1024;
     int max_batch = 512;
+    bool is_loaded() const { return true; }
+    void ensure_loaded() {}
+    void unload() {}
     void release_kv_from(int) const {}
     int safe_prefill_chunk(int, int rem) const { return std::min(max_batch, rem); }
     std::vector<__fp16> k_cache, v_cache;

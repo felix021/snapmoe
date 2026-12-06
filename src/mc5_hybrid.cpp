@@ -551,14 +551,71 @@ struct Mc5HybridEngine {
     int n_threads = 4;
     mc5_htp::AsyncRunner gpu_worker;
 
+    // Saved load parameters for zero-power idle unload + transparent auto-reload
+    bool tp_inited = false;
+    bool loaded = false;
+    std::string saved_path, saved_htp_lib;
+    int saved_cache_slots = 0, saved_pin_layers = -1;
+    bool saved_preload = true, saved_use_gpu = false;
+
     // ThreadPool LAST so it stops FIRST on destruction
     ThreadPool tp;
 
     double t_dense = 0, t_attn = 0, t_moe = 0, t_lmhead = 0;
 
+    bool is_loaded() const { return loaded; }
+
+    void unload() {
+        if (!loaded) return;
+        gpu_worker.shutdown();
+        htp.shutdown();
+        kv.destroy();
+        std::vector<uint8_t>().swap(ram_experts);
+        std::vector<float>().swap(host_fp32_params);
+        std::vector<float>().swap(rope_cos);
+        std::vector<float>().swap(rope_sin);
+        rope_len = 0;
+        std::vector<float>().swap(act_x);     std::vector<float>().swap(act_norm);
+        std::vector<float>().swap(act_rot);   std::vector<float>().swap(act_q);
+        std::vector<float>().swap(act_k);     std::vector<float>().swap(act_v);
+        std::vector<float>().swap(act_gate);  std::vector<float>().swap(act_attn);
+        std::vector<float>().swap(act_ff1);   std::vector<float>().swap(act_ff2);
+        std::vector<float>().swap(act_moe);   std::vector<float>().swap(act_logits);
+        std::vector<float>().swap(act_rlogits);
+        std::vector<int8_t>().swap(norm_xq);
+        std::vector<float>().swap(norm_xs);   std::vector<float>().swap(norm_xsum);
+        std::vector<int>().swap(exp_cnt);     std::vector<int>().swap(exp_tok_ids);
+        std::vector<int>().swap(tok_k);       std::vector<int>().swap(tok_eids);
+        std::vector<float>().swap(exp_tok_w); std::vector<float>().swap(tok_ew);
+        for (int t = 0; t < 8; t++) wscratch[t] = WorkerScratch{};
+        gpu_scratch = WorkerScratch{};
+        if (file_map && file_map != MAP_FAILED) { munmap(file_map, file_size); file_map = nullptr; }
+        if (fd >= 0) { close(fd); fd = -1; }
+        embd_base = dense_base = experts_base = lm_head = nullptr;
+        output_norm = nullptr;
+        memset(layer_exp_ptr, 0, sizeof(layer_exp_ptr));
+        loaded = false;
+        printf("[mc5-idle] Unloaded weights & closed HTP0 session (DSP=0 MB, VmRSS=%zu MB)\n", get_vm_rss_mb());
+        fflush(stdout);
+    }
+
+    void ensure_loaded() {
+        if (loaded) return;
+        double t0 = now_s();
+        int keep_topk = active_topk;
+        pin_layers = saved_pin_layers;
+        load(saved_path.c_str(), saved_htp_lib.c_str(), max_ctx, saved_cache_slots, n_threads, saved_preload, saved_use_gpu);
+        if (keep_topk > 0) active_topk = keep_topk;
+        printf("[mc5-idle] Auto-reloaded model + HTP0 in %.2fs (VmRSS=%zu MB)\n", now_s() - t0, get_vm_rss_mb());
+        fflush(stdout);
+    }
+
     void load(const char *path, const char *htp_lib_dir, int ctx_len, int cache_slots, int n_th, bool preload_ram, bool enable_gpu) {
+        saved_path = path; saved_htp_lib = htp_lib_dir;
+        saved_cache_slots = cache_slots; saved_preload = preload_ram; saved_use_gpu = enable_gpu;
+        if (!tp_inited) saved_pin_layers = pin_layers;
         max_ctx = ctx_len; n_threads = n_th; use_gpu = enable_gpu;
-        tp.init(n_threads);
+        if (!tp_inited) { tp.init(n_threads); tp_inited = true; }
 
         fd = open(path, O_RDONLY);
         if (fd < 0) { perror("open mc5"); exit(1); }
@@ -572,7 +629,7 @@ struct Mc5HybridEngine {
             fprintf(stderr, "Invalid MC5 v2 file!\n"); exit(1);
         }
         active_topk = (int)hdr.n_experts_used;
-        tok.load(file_map + hdr.off_tokenizer);
+        if (tok.vocab.empty()) tok.load(file_map + hdr.off_tokenizer);
 
         embd_base = file_map + hdr.off_embd;
         embd_row_stride = (4 + hdr.n_embd + 15) & ~size_t(15);
@@ -741,6 +798,7 @@ struct Mc5HybridEngine {
         for (int t = 0; t < n_threads; t++) wscratch[t].init(64, 64, (int)hdr.n_embd, (int)hdr.n_ff_exp);
         if (use_gpu) gpu_scratch.init(128, B, (int)hdr.n_embd, (int)hdr.n_ff_exp);
 
+        loaded = true;
         printf("[mc5-v5-hybrid] Ready! NPU=Hexagon-v81-HMX | GPU=%s | CPU=%dT | KV=%s(lazy, max=%.1fMB @ %dK, %.2fKB/tok) | VmRSS=%zuMB\n",
                use_gpu ? "Adreno-840-OpenCL" : "OFF", n_threads,
                mc5_kv::kv_type_name(kv_type), kv.max_capacity_mb(), max_ctx / 1024, kv.kb_per_token(), get_vm_rss_mb());
@@ -1380,7 +1438,7 @@ int main(int argc, char **argv) {
         fprintf(stderr,
             "Usage: %s -m <model.mc5> [options]\n"
             "  Inference : [-p <prompt>|-f <file>] [-n 48] [-c 2048] [--chat] [--bench-pp N]\n"
-            "  Serving   : --serve [--host 127.0.0.1] [--port 8080] [--model-name minicpm5-15b-a2.5b]\n"
+            "  Serving   : --serve [--host 127.0.0.1] [--port 18080] [--model-name minicpm5-15b-a2.5b] [--idle-unload 180]\n"
             "  Hybrid    : [--htp-lib ./lib] [--npu-frac 0.85] [--dec-dev gpu|npu-gpu|cpu] [--no-gpu] [--threads 4] [--kv-type q8q4|q4|f16]\n"
             "  SpecDecode: [--spec none|ngram|self|bench-verify] [--draft-k 5] [--draft-topk 2] [--draft-skip 2]\n",
             argv[0]);
@@ -1388,7 +1446,7 @@ int main(int argc, char **argv) {
     }
     const char *model_path = nullptr, *prompt_file = nullptr, *htp_lib = "./lib";
     std::string prompt = "Hello", host = "127.0.0.1", model_name = "minicpm5-15b-a2.5b", spec_mode = "none", dec_dev = "gpu", kv_type_str = "q8q4";
-    int n_gen = 48, ctx_len = 0, topk = -1, cache_slots = 0, pin_layers = -1, ram_mb = 3450, n_threads = 4, draft_k = 5, draft_topk = 2, draft_skip = 0, bench_pp = 0, port = 8080;
+    int n_gen = 48, ctx_len = 0, topk = -1, cache_slots = 0, pin_layers = -1, ram_mb = 3450, n_threads = 4, draft_k = 5, draft_topk = 2, draft_skip = 0, bench_pp = 0, port = 18080, idle_unload = 0;
     float exp_mass = 1.0f, npu_frac = 0.85f;
     bool use_chat = false, preload = true, warmup_run = false, serve_mode = false, default_thinking = false, use_gpu = true;
 
@@ -1421,6 +1479,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--port") == 0 && i+1<argc) port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--model-name") == 0 && i+1<argc) model_name = argv[++i];
         else if (strcmp(argv[i], "--kv-type") == 0 && i+1<argc) kv_type_str = argv[++i];
+        else if (strcmp(argv[i], "--idle-unload") == 0 && i+1<argc) idle_unload = atoi(argv[++i]);
         else if (strcmp(argv[i], "--thinking") == 0) default_thinking = true;
     }
     if (!model_path) return 1;
@@ -1442,7 +1501,7 @@ int main(int argc, char **argv) {
            now_s() - t_load0, mc5_kv::kv_type_name(eng.kv_type), eng.npu_moe_frac, (int)eng.use_gpu, eng.pin_layers, n_threads, eng.active_topk, spec_mode.c_str(), get_vm_rss_mb());
 
     if (serve_mode) {
-        mc5_srv::run_http_server(eng, host, port, model_name, default_thinking, spec_mode, draft_k);
+        mc5_srv::run_http_server(eng, host, port, model_name, default_thinking, spec_mode, draft_k, idle_unload);
         return 0;
     }
 

@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <functional>
 #include <unistd.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -785,10 +786,37 @@ static inline int sample_logits(
     return cand[0].second;
 }
 
+// Exact periodic repetition-loop detector (zero logit distortion, catches runaway loops before burning 8192 tokens!)
+static inline int detect_rep_loop(const std::vector<int> &gen) {
+    int n = (int)gen.size();
+    if (n < 24) return 0;
+    auto check_range = [&](int pmin, int pmax, int min_reps) -> int {
+        for (int p = pmin; p <= pmax; p++) {
+            int need = p * min_reps;
+            if (n < need) continue;
+            bool rep = true;
+            for (int i = 0; i < need - p; i++) {
+                if (gen[n - 1 - i] != gen[n - 1 - i - p]) { rep = false; break; }
+            }
+            if (rep) return p;
+        }
+        return 0;
+    };
+    if (int p = check_range(1, 4, 12))   return p; // 12 consecutive repeats of 1..4 tokens
+    if (int p = check_range(5, 24, 6))   return p; // 6 consecutive repeats of 5..24 tokens
+    if (int p = check_range(25, 128, 4)) return p; // 4 consecutive repeats of 25..128 tokens
+    return 0;
+}
+
+static inline double srv_now_s() {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
 template <typename Engine>
 static void run_http_server(
     Engine &eng, const std::string &host, int port, const std::string &model_name,
-    bool default_thinking, const std::string &spec_mode, int draft_k
+    bool default_thinking, const std::string &spec_mode, int draft_k, int idle_unload_sec = 0
 ) {
     signal(SIGPIPE, SIG_IGN);
     int srv = socket(AF_INET, SOCK_STREAM, 0);
@@ -802,8 +830,8 @@ static void run_http_server(
     if (bind(srv, (sockaddr *)&addr, sizeof(addr)) < 0) { perror("bind"); exit(1); }
     if (listen(srv, 16) < 0) { perror("listen"); exit(1); }
 
-    printf("[mc5-http] Listening on http://%s:%d (model=%s, ctx=%d, top-k=%d)\n",
-           host.c_str(), port, model_name.c_str(), eng.max_ctx, eng.active_topk);
+    printf("[mc5-http] Listening on http://%s:%d (model=%s, ctx=%d, top-k=%d, idle-unload=%ds)\n",
+           host.c_str(), port, model_name.c_str(), eng.max_ctx, eng.active_topk, idle_unload_sec);
     printf("[mc5-http] OpenAI    : http://%s:%d/v1/chat/completions\n", host.c_str(), port);
     printf("[mc5-http] Anthropic : http://%s:%d/v1/messages  (export ANTHROPIC_BASE_URL=http://127.0.0.1:%d)\n",
            host.c_str(), port, port);
@@ -817,8 +845,21 @@ static void run_http_server(
     std::vector<int> kv_tokens;
     uint64_t rng = (uint64_t)time(nullptr) ^ 0x9E3779B97F4A7C15ULL;
     uint64_t req_counter = 0;
+    double last_active_s = srv_now_s();
 
     while (true) {
+        if (idle_unload_sec > 0 && eng.is_loaded()) {
+            struct pollfd pfd{}; pfd.fd = srv; pfd.events = POLLIN;
+            int pr = poll(&pfd, 1, 5000);
+            if (pr == 0) {
+                if ((srv_now_s() - last_active_s) >= (double)idle_unload_sec) {
+                    eng.unload();
+                    kv_tokens.clear();
+                }
+                continue;
+            }
+            if (pr < 0) continue;
+        }
         sockaddr_in caddr{}; socklen_t clen = sizeof(caddr);
         int cfd = accept(srv, (sockaddr *)&caddr, &clen);
         if (cfd < 0) continue;
@@ -835,10 +876,11 @@ static void run_http_server(
             Value r = Value::make_obj();
             r.set("status", Value::make_str("ok"));
             r.set("model", Value::make_str(model_name));
+            r.set("loaded", Value::make_bool(eng.is_loaded()));
             send_http_json(cfd, 200, "OK", mc5_json::dump(r));
             close(cfd); continue;
         }
-        if (req.method == "GET" && req.path == "/v1/models") {
+        if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/models")) {
             Value m = Value::make_obj();
             m.set("id", Value::make_str(model_name));
             m.set("object", Value::make_str("model"));
@@ -905,6 +947,13 @@ static void run_http_server(
         }
         max_tokens = std::min(max_tokens, std::max(1, eng.max_ctx - (int)tokens.size() - 2));
 
+        // Ensure weights & HTP0 NPU are loaded (transparently wakes up from zero-power idle standby!)
+        if (!eng.is_loaded()) {
+            eng.ensure_loaded();
+            kv_tokens.clear();
+        }
+        last_active_s = srv_now_s();
+
         // Compute KV-cache prefix reuse!
         int common = 0;
         int max_common = std::min((int)kv_tokens.size(), (int)tokens.size() - 1);
@@ -959,8 +1008,9 @@ static void run_http_server(
             }
         };
 
+        bool client_gone = false;
         auto emit_stream_text = [&](const std::string &chunk) {
-            if (!stream || chunk.empty()) return;
+            if (!stream || chunk.empty() || client_gone) return;
             ensure_sse_open();
             if (is_anthropic) {
                 if (!sse_text_block_open) {
@@ -971,7 +1021,7 @@ static void run_http_server(
                     ev.set("type", Value::make_str("content_block_start"));
                     ev.set("index", Value::make_num(sse_block_idx));
                     ev.set("content_block", std::move(cb));
-                    send_str(cfd, "event: content_block_start\ndata: " + mc5_json::dump(ev) + "\n\n");
+                    if (!send_str(cfd, "event: content_block_start\ndata: " + mc5_json::dump(ev) + "\n\n")) { client_gone = true; return; }
                     sse_text_block_open = true;
                 }
                 Value delta = Value::make_obj();
@@ -981,7 +1031,7 @@ static void run_http_server(
                 ev.set("type", Value::make_str("content_block_delta"));
                 ev.set("index", Value::make_num(sse_block_idx));
                 ev.set("delta", std::move(delta));
-                send_str(cfd, "event: content_block_delta\ndata: " + mc5_json::dump(ev) + "\n\n");
+                if (!send_str(cfd, "event: content_block_delta\ndata: " + mc5_json::dump(ev) + "\n\n")) client_gone = true;
             } else {
                 Value delta = Value::make_obj();
                 delta.set("role", Value::make_str("assistant"));
@@ -997,7 +1047,7 @@ static void run_http_server(
                 ev.set("created", Value::make_num((double)time(nullptr)));
                 ev.set("model", Value::make_str(req_model));
                 ev.set("choices", std::move(choices));
-                send_str(cfd, "data: " + mc5_json::dump(ev) + "\n\n");
+                if (!send_str(cfd, "data: " + mc5_json::dump(ev) + "\n\n")) client_gone = true;
             }
         };
 
@@ -1007,9 +1057,11 @@ static void run_http_server(
         int next_tok = sample_logits(eng.act_logits.data(), (int)eng.hdr.vocab_size, temperature, top_p, top_k, rng);
         std::string raw_out;
         std::string streamed_prefix;
+        std::vector<int> gen_ids;
         int gen_toks = 0;
         bool hit_max = false;
         bool hit_stop_seq = false;
+        int rep_loop_period = 0;
 
         if (stream && (started_in_think || has_tools)) {
             // Buffer lightly if inside <think> or watch for '<function' when tools are active
@@ -1021,7 +1073,18 @@ static void run_http_server(
             if (is_stop_tok(tok_id)) return false;
             std::string piece = eng.tok.decode_token(tok_id);
             raw_out += piece;
+            gen_ids.push_back(tok_id);
             gen_toks++;
+
+            // Catch runaway periodic repetition loops (prevents burning 8192 tokens & overheating!)
+            if (gen_toks >= 24) {
+                int lp = detect_rep_loop(gen_ids);
+                if (lp > 0) {
+                    rep_loop_period = lp;
+                    hit_stop_seq = true;
+                    return false;
+                }
+            }
 
             // Check custom stop sequences
             for (const auto &ss : stop_seqs) {
@@ -1060,6 +1123,7 @@ static void run_http_server(
                     }
                 }
             }
+            if (client_gone) return false;
             return gen_toks < max_tokens;
         };
 
@@ -1127,10 +1191,13 @@ static void run_http_server(
         ParsedOutput parsed = parse_model_output(raw_out, started_in_think);
         bool has_tc = !parsed.tool_calls.empty();
 
-        printf("[http] %s %s | in=%zu (reuse=%d, pp=%d @ %.1f t/s) | out=%d @ %.1f t/s | tools=%zu\n",
+        last_active_s = srv_now_s();
+        printf("[http] %s %s | in=%zu (reuse=%d, pp=%d @ %.1f t/s) | out=%d @ %.1f t/s | tools=%zu%s%s\n",
                req.method.c_str(), req.path.c_str(), tokens.size(), common, n_prefill,
                n_prefill / std::max(1e-6, pp_s), gen_toks, std::max(1, gen_toks - 1) / std::max(1e-6, dec_s),
-               parsed.tool_calls.size());
+               parsed.tool_calls.size(),
+               rep_loop_period ? " [REP-LOOP-STOP]" : "",
+               client_gone ? " [CLIENT-ABORT]" : "");
         fflush(stdout);
 
         if (stream) {

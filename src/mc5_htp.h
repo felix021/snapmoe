@@ -247,6 +247,11 @@ struct AsyncRunner {
     bool busy = false, stop = false;
 
     void start() {
+        if (th.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            busy = false; stop = false;
+        }
         th = std::thread([this]() {
             while (true) {
                 std::function<void()> job;
@@ -265,6 +270,15 @@ struct AsyncRunner {
             }
         });
     }
+    void shutdown() {
+        if (!th.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv_go.notify_one();
+        th.join();
+    }
     void launch(std::function<void()> f) {
         {
             std::lock_guard<std::mutex> lk(mu);
@@ -277,14 +291,7 @@ struct AsyncRunner {
         std::unique_lock<std::mutex> lk(mu);
         cv_done.wait(lk, [&]() { return !busy; });
     }
-    ~AsyncRunner() {
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            stop = true;
-        }
-        cv_go.notify_one();
-        if (th.joinable()) th.join();
-    }
+    ~AsyncRunner() { shutdown(); }
 };
 
 struct PendingScatter {
@@ -350,7 +357,12 @@ struct HtpEngine {
 
     template <typename LayerArr, typename TP>
     bool init(const char *lib_dir, const Mc5Header &hdr, const LayerArr *src_layers, const uint8_t *src_lm_head, TP &tp) {
-        ggml_backend_load_all_from_path(lib_dir);
+        shutdown();
+        static bool backends_loaded = false;
+        if (!backends_loaded) {
+            ggml_backend_load_all_from_path(lib_dir);
+            backends_loaded = true;
+        }
         ggml_backend_dev_t dev = ggml_backend_dev_by_name("HTP0");
         if (!dev) { fprintf(stderr, "[mc5-htp] HTP0 device not found!\n"); return false; }
         be = ggml_backend_dev_init(dev, nullptr);
@@ -1083,19 +1095,30 @@ struct HtpEngine {
         }
     }
 
-    ~HtpEngine() {
-        if (allocr_dec)   ggml_gallocr_free(allocr_dec);
-        if (allocr_dense) ggml_gallocr_free(allocr_dense);
-        if (allocr_pp[1]) ggml_gallocr_free(allocr_pp[1]);
-        if (allocr_pp[0]) ggml_gallocr_free(allocr_pp[0]);
-        if (buf_xlayer)   ggml_backend_buffer_free(buf_xlayer);
-        if (ctx_xlayer)   ggml_free(ctx_xlayer);
-        if (buf_pp)       ggml_backend_buffer_free(buf_pp);
-        if (ctx_pp)       ggml_free(ctx_pp);
-        if (buf_dense)    ggml_backend_buffer_free(buf_dense);
-        if (ctx_dense)    ggml_free(ctx_dense);
-        if (be)           ggml_backend_free(be);
+    void shutdown() {
+        htp_worker.shutdown();
+        if (allocr_dec)   { ggml_gallocr_free(allocr_dec); allocr_dec = nullptr; }
+        if (allocr_dense) { ggml_gallocr_free(allocr_dense); allocr_dense = nullptr; }
+        if (allocr_pp[1]) { ggml_gallocr_free(allocr_pp[1]); allocr_pp[1] = nullptr; }
+        if (allocr_pp[0]) { ggml_gallocr_free(allocr_pp[0]); allocr_pp[0] = nullptr; }
+        if (buf_xlayer)   { ggml_backend_buffer_free(buf_xlayer); buf_xlayer = nullptr; }
+        if (ctx_xlayer)   { ggml_free(ctx_xlayer); ctx_xlayer = nullptr; }
+        if (buf_pp)       { ggml_backend_buffer_free(buf_pp); buf_pp = nullptr; }
+        if (ctx_pp)       { ggml_free(ctx_pp); ctx_pp = nullptr; }
+        if (buf_dense)    { ggml_backend_buffer_free(buf_dense); buf_dense = nullptr; }
+        if (ctx_dense)    { ggml_free(ctx_dense); ctx_dense = nullptr; }
+        if (be)           { ggml_backend_free(be); be = nullptr; }
+        buft = nullptr;
+        x_layer_htp = nullptr; lm_head = rht512 = rht4096 = nullptr;
+        memset(layers, 0, sizeof(layers));
+        memset(pp_g, 0, sizeof(pp_g)); memset(pp_u, 0, sizeof(pp_u)); memset(pp_d, 0, sizeof(pp_d));
+        std::vector<uint8_t>().swap(graph_mem);
+        std::vector<uint8_t>().swap(graph_mem_pp[0]);
+        std::vector<uint8_t>().swap(graph_mem_pp[1]);
+        ready = false;
     }
+
+    ~HtpEngine() { shutdown(); }
 };
 
 } // namespace mc5_htp
