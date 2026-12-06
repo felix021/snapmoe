@@ -11,7 +11,7 @@ flowchart LR
     In["Prompt / Decode Tokens"] --> Tok["Standard cl100k/Llama-3 BPE<br/>(\p{N}{1,3} + Indent + Newlines)"]
     Tok --> Emb["Q8_ROW Embeddings<br/>(Demand-Paged mmap)"]
     Emb --> Attn["Hexagon v81 HMX NPU<br/>Mega-Fused 1-Graph Attention<br/>(QKV+Gate+RoPE+FlashAttn+RHT4096+O)"]
-    Attn --> KV[("Lazy mmap 128K KV Cache<br/>Q8_0 K + Q4_0 V (11.4 KB/tok)<br/>MADV_DONTNEED on Reset")]
+    Attn --> KV[("Dynamic Lazy mmap 128K KV Pool<br/>Q8_0 K + Q8_0 V (14.9 KB/tok)<br/>1..4 Slots, Cap MB + MADV_DONTNEED")]
     Attn --> ShR["Hexagon v81 HMX NPU<br/>Fused Shared Expert + F16 Router"]
     ShR --> Route["Mid-Cores cpu0..5<br/>NEON Sigmoid + Top-K + Parallel Bucketing"]
     Route --> MoE["Hexagon v81 HMX NPU (Prefill)<br/>Double-Buffered Ping-Pong MoE (2x32E)<br/>ggml_get_rows + Gate/Up/SiLU/RHT512/Down"]
@@ -51,21 +51,24 @@ MiniCPM5 uses GQA 16:1 (`Hkv = 2`, `HD = 128`) with `rope_freq_base = 5,000,000`
 | KV Mode | Bytes / Token (28L) | 32K Full | 64K Full | 128K Full | Startup RSS (`mmap`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `f16` | 28.00 KB | 896 MB | 1,792 MB | 3,584 MB | **0 MB** |
-| **`q8q4`** (Default) | **11.38 KB** (2.46× smaller) | **364 MB** | **728 MB** | **1,456 MB** | **0 MB** |
-| **`q4`** | **7.88 KB** (3.56× smaller) | **252 MB** | **504 MB** | **1,008 MB** | **0 MB** |
+| **`q8`** (Default) | **14.88 KB** (1.88× smaller) | **476 MB** | **952 MB** | **1,904 MB** | **0 MB** |
+| `q8q4` | 11.38 KB (2.46× smaller) | 364 MB | 728 MB | 1,456 MB | **0 MB** |
+| `q4` | 7.88 KB (3.56× smaller) | 252 MB | 504 MB | 1,008 MB | **0 MB** |
 
-### Why `q8q4` (`Q8_0 K + Q4_0 V`) Is Default
-- **Keys (`K`) feed into `softmax(Q·Kᵀ/√d)`**: Exponential amplification makes `K` sensitive to 4-bit quantization noise across tens of thousands of competing tokens. `Q8_0` (group-32, 256 levels) keeps attention distribution nearly lossless.
-- **Values (`V`) undergo linear weighted averaging (`Σ p_i V_i`)**: Naturally noise-tolerant; `Q4_0` (group-32, INT4) introduces negligible perplexity drift while cutting V storage and bandwidth by 3.56×.
-- **Memory Reclamation**: When a new conversation resets or shortens the KV prefix, `release_kv_from(common)` calls `madvise(MADV_DONTNEED)` per layer to return physical pages to Android immediately.
+### Why `q8` (`Q8_0 K + Q8_0 V`) Is Default
+- **Keys (`K`) feed into `softmax(Q·Kᵀ/√d)`**: Exponential amplification makes `K` sensitive to 4-bit quantization noise across long contexts. `Q8_0` (group-32, 256 levels) preserves attention weights accurately.
+- **Values (`V`) on 2-KV-Head GQA (`Hkv = 2`)**: Because MiniCPM5 compresses all 32 attention heads onto just 2 KV heads, symmetric 4-bit `Q4_0 V` (only 15 levels) can degrade system-prompt recall on long coding-agent prompts. Keeping `V` at `Q8_0` matches `FP16` fidelity while still cutting KV memory and bandwidth by **1.88×**.
+- **Dynamic On-Demand KV Slot Pool (`--kv-slots 4`, `--kv-max-mb 1536`)**: Starts with 1 lazy slot (`0 MB` physical RAM) and allocates extra slots only when an interleaved auxiliary request (e.g., title generation or health probe) would otherwise clobber the main conversation's cached prefix. When total live KV exceeds `--kv-max-mb`, the LRU inactive slot is reclaimed immediately via `madvise(MADV_DONTNEED)`.
+- **Static-First Prompt Normalization (`src/mc5_server.h`)**: Strips per-turn rotating billing headers (`x-anthropic-billing-header: ... cch=`), deterministically sorts `<tools>` first, and defers volatile uncached system reminders (`<system-reminder>`, timestamps, `gitStatus`) to the latest `user` message — raising multi-turn KV prefix cache reuse from `0.1%` to **`95.7%–99.0%`**.
 
 ---
 
-## 4. Android / ColorOS Memory & Daily-Driver Politeness
+## 4. Android / ColorOS Memory, Idle Standby & Thermal Politeness
 
 1. **Anti-ColorOS-Eviction Loader (`--ram-mb`)**: ColorOS's `memory.force_shrink_file` aggressively evicts `MAP_PRIVATE` file page cache down to ~1.8 GB even when RAM is available. SnapMoE parallel-`pread`s up to `--ram-mb` of MoE layers into anonymous RAM and calls `POSIX_FADV_DONTNEED` on the file cache, plus `MADV_DONTNEED` on the 640 MB host Dense page cache after `htp.init()`.
 2. **Prime-Core Isolation**: All threads are pinned to `cpu0..5` (`Cpus_allowed_list: 0-5`); Prime cores `cpu6..7` remain 100% available for Android UI/apps.
-3. **`BurstGuard` Thread Pool**: Busy-waits briefly ONLY inside `forward()` for sub-microsecond barriers, then immediately enters `condvar` sleep upon return → **`0.00%` idle CPU**.
-4. **Adaptive Speculative Decoding**:
+3. **`BurstGuard` & Zero-Power Idle Unload (`--idle-unload 180`)**: Busy-waits briefly ONLY inside `forward()`, immediately sleeping on `condvar` (`0.00%` idle CPU). After 180s of inactivity, `unload()` frees pinned weights, unmaps the model, and shuts down the Hexagon HTP0 `burst` session (`VmRSS ≈ 5–40 MB`, `DSP = 0 MB`), transparently auto-reloading in **`~2.7s`** on the next chat request.
+4. **Runaway Repetition Breaker & SSE Client-Abort**: `detect_rep_loop()` catches periodic `1–128` token loops early, and write errors on disconnected SSE sockets abort generation immediately.
+5. **Adaptive Speculative Decoding**:
    - **N-gram (`--spec ngram --draft-k 15`)**: Requires `m ≥ 2` token suffix matches (avoiding noisy single-space false triggers), scales draft length dynamically (`cur_k` grows up to `draft_k` on hits, shrinks on misses).
    - **Self-Speculative (`--spec self`)**: Drafts with reduced active experts (`--draft-topk 2`) and middle-layer skipping (`--draft-skip 2`), verified in one exact `top-16` forward pass.

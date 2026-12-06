@@ -2,14 +2,14 @@
 
 [English](README.md) | [中文](README_CN.md)
 
-> **面向骁龙旗舰手机的极简 NPU-First MoE 推理引擎 — 875 tok/s Prefill、62–80 tok/s 投机解码、128K 懒分配量化 KV（`Q8_0/Q4_0`）、大核 0% 占用、兼容 OpenAI & Anthropic HTTP 接口。**
+> **面向骁龙旗舰手机的极简 NPU-First MoE 推理引擎 — 峰值 875 tok/s Prefill、128K 懒分配量化 KV（`Q8_0/Q4_0`）、95–99% 多轮 KV 前缀复用、大核 0% 占用、已在真机完整跑通 Pi Coding Agent / Claude Code 协议。**
 
-SnapMoE 是一个轻量、零框架臃肿的独立 C++17 推理引擎，探索在骁龙旗舰 Android 手机（实测机型：**OnePlus 15 / SM8850**：Oryon Gen 3 CPU + Hexagon v81 HMX NPU + Adreno 840 GPU）上直接运行稀疏混合专家大模型（当前已完整适配并验证 **MiniCPM5-15B-A2.5B**，28 层 / 160 专家 / top-16）。
+SnapMoE 是一个轻量、零框架臃肿的独立 C++17 推理引擎，用于在骁龙旗舰 Android 手机（实测机型：**OnePlus 15 / SM8850**：Oryon Gen 3 CPU + Hexagon v81 HMX NPU + Adreno 840 GPU）上直接运行稀疏混合专家大模型（当前已完整适配并验证 **MiniCPM5-15B-A2.5B**，28 层 / 160 专家 / top-16）。
 
-> **项目定位与真机散热实况说明（Demo / 研究参考）**
-> 本项目定位为**移动端 Hexagon NPU 跑大 MoE 模型的工程探索与参考 Demo**：
-> - **适用场景**：离线中短上下文问答、单文件小段代码编辑（`2K–4K` 上下文）、移动端 NPU/KV 量化架构基准研究，以及零闲置开销的按需短时调用（开启 `--idle-unload` 后待机自动释放至 `~5–40 MB` 内存与 `0 MB` DSP）。
-> - **裸机散热物理上限**：像 **Claude Code** 这类重度多轮 Agent 工具单轮常发送 `26K–28K+` token Prompt，且动态系统头会破坏 KV 前缀缓存复用（实测 `reuse=34 / 28,488`），导致连续数分钟满载运行 NPU + LPDDR5X（整机功耗 ~10–14W，远超被动散热手机 ~4–5W 的稳态散热上限）。在无外接散热（如半导体散热背夹）的日常手机上，持续跑重度 Claude Code 会触发系统温控/高温保护——请将本项目视为**技术参考 Demo 与短时离线工具**，而非日常裸机替代云端重度 Coding Agent。
+> **真实可用性与手机散热说明**
+> 在切到 **`Q4_ROW + RHT`**（`cos=0.9941`）权重、默认 **`Q8_0` KV 缓存**，并补齐**静态优先 Prompt 规范化 + 动态多槽 KV 池（实测多轮前缀复用率 `95.7%–99.0%`）**后，本项目**已经可以在 OnePlus 15 上真正跑通 Pi Coding Agent 等本地编码代理**——回答连贯准确、工具调用正常、无复读循环，空闲 3 分钟后自动卸载至 `5–40 MB` 内存与 `0 MB` DSP，下次请求约 `2.7s` 透明唤醒。
+> - **实际适用场景**：真实多轮 **Pi Coding Agent** 轻量编码对话、离线代码生成与单文件修改、短时工具调用、移动端 NPU/MoE 推理架构参考与 Demo 演示。
+> - **手机散热限制（重要）**：即便 KV 复用率已拉满、回答质量已过关，**日常手机被动散热的物理上限依然存在**——NPU + LPDDR5X 持续推理功耗约 `10–14W`，显著高于被动散热机身 `~4–5W` 的稳态散热能力。短会话、间歇使用体验顺滑；但如果长时间连续跑几十轮重型 Agent 任务（尤其是 26K+ 上下文的 Claude Code），无外接散热（如半导体散热背夹）的裸机仍会显著升温并触发温控降频/高温保护。因此建议将其作为**轻量/离线随身助手、短时应急工具与工程参考**，不建议替代云端进行长时间高强度裸机开发。
 
 ---
 
@@ -44,13 +44,14 @@ SnapMoE 是一个轻量、零框架臃肿的独立 C++17 推理引擎，探索�
 
 | 测试场景 | 模型与配置 | 实测速度 | 内存 (`VmRSS`) | 备注 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Prefill（真实 2.3K 代码 + 中文问答）** | `q2_rht`, `--exp-mass 0.85` | **875.6 tok/s** | 3.68 GB | 准确回答源码细节，0 majflt |
-| **Prefill（满 `top-16` 精确基准，`B=3072`）** | `q2_rht`, `--exp-mass 1.0` | **811.9 tok/s** | 3.65 GB | 满 16/16 专家，0 majflt |
-| **Prefill（真实 2.3K 代码 + 中文问答）** | `q25`, `--exp-mass 0.88` | **637.0 tok/s** | 3.66 GB | 中文理解与工具调用精度最佳 |
-| **投机解码（代码改写，CLI）** | `q2_rht`, `--spec ngram -k 15` | **80.0 tok/s** | 3.52 GB | 接受率 95.3%，`12.68 tok/step`，逐字符精确 |
-| **投机解码（代码改写，HTTP SSE）** | `q25`, `--spec ngram -k 15` | **62.4 tok/s** | 3.74 GB | 实时流式输出，逐字符精确 |
+| **Pi Agent 首轮（1.7K 系统头 + 工具）** | `q4`（推荐）, `kv=q8` | **353–389 tok/s** Prefill | 2.97 GB | 回答自然准确，无幻觉无复读 |
+| **Pi Agent 次轮（工具调用，HTTP）** | `q4`, `kv=q8`, `--spec ngram` | 整轮 **3.04 s**（`pp=18`） | 2.97 GB | **99.0% KV 前缀命中**（`1730/1748`），正确调用 `bash` |
+| **长代码生成（1023 tok 快排）** | `q4`, `kv=q8`, `--spec ngram` | **18.4 tok/s** | 2.97 GB 常驻 | 3 版本代码 + 复杂度表，零复读（比 `q3` 快 40%） |
+| **代码改写（HTTP，130 tok，冷页缓存）** | `q4`, `kv=q8`, `--spec ngram` | **23.3 tok/s** | 2.94 GB 常驻 | 待机卸载后 **2.69 s** 透明自动重载 |
+| **Prefill 吞吐上限（2.3K 代码 + 中文）** | `q2_rht`, `--exp-mass 0.85` | **875.6 tok/s** | 3.68 GB | 极速吞吐基准（`B=3072` 满 top-16：**811.9 tok/s**） |
+| **投机解码吞吐上限（代码改写）** | `q2_rht` / `q25`, `-k 15` | **80.0 / 62.4 tok/s** | 3.52–3.74 GB | CLI（接受率 95.3%）/ HTTP SSE 峰值基准 |
 | **16.8K 源码“大海捞针”（`ctx=128K`）** | `q25`, `--kv-type q8q4` | **374.9 / 9.96 tok/s** | 2.78→3.52 GB | **100% 精确召回** (`ORION-8492-DELTA`) |
-| **常驻服务待机态（`ctx=128K`）** | `q25`, `--idle-unload 180` | **0.0% CPU / 0% GPU** | 5–40 MB (卸载后) | `cpus=0-5`，`8/8` HTTP 接口测试全通 |
+| **常驻服务待机态（`ctx=128K`）** | `q4`, `--idle-unload 180` | **0.0% CPU / 0% GPU** | **5–40 MB**（0 MB DSP） | `cpus=0-5`，下次聊天 **2.69 s** 自动重载 |
 
 更多细节（含 Claude Code 26K–28K 压力实测与功耗/温控遥测）见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
@@ -150,7 +151,7 @@ export OPENAI_API_KEY=local-snapmoe
 
 ## 文档导航
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — NPU-First 架构设计、HTP0 融合计算图、128K `q8q4` 懒分配 KV 与防驱逐调度
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — NPU-First 架构设计、HTP0 融合计算图、128K `q8` 懒分配 KV 与动态槽位池、防驱逐调度
 - [docs/MODELS.md](docs/MODELS.md) — MiniCPM5-15B-A2.5B 模型获取、`gguf_to_mc5` 转换命令与预设对比
 - [docs/BUILD_AND_DEPLOY.md](docs/BUILD_AND_DEPLOY.md) — 编译构建、Hexagon 依赖配置与 Magisk 常驻服务部署
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — OnePlus 15 真机全量实测基准、Claude Code 温控实况与资源遥测

@@ -24,7 +24,7 @@ make cpu
 
 Run directly:
 ```bash
-./build/mc5_engine -m ./models/minicpm5_v2_q25.mc5 --serve --port 18080 -c 8192 --threads 6 --spec ngram --draft-k 7
+./build/mc5_engine -m ./models/minicpm5_v2_q4.mc5 --serve --port 18080 -c 8192 --threads 6 --spec ngram --draft-k 7
 ```
 
 ---
@@ -59,8 +59,8 @@ make push-hybrid ADB="adb -s <device-serial>" DEV_DIR=/data/local/tmp/snapmoe
 ```bash
 ADB="adb -s <device-serial>" \
 DEV_DIR=/data/local/tmp/snapmoe \
-MODEL_PATH=/data/local/tmp/snapmoe/models/minicpm5_v2_q25.mc5 \
-./scripts/serve_hybrid.sh --port 18080 --ctx 131072 --kv-type q8q4 --ram-mb 2800
+MODEL_PATH=/data/local/tmp/snapmoe/models/minicpm5_v2_q4.mc5 \
+./scripts/serve_hybrid.sh --port 18080 --ctx 131072 --kv-type q8 --kv-slots 4 --kv-max-mb 1536 --ram-mb 2800 --idle-unload 180
 ```
 
 ---

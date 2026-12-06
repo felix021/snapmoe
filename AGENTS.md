@@ -11,7 +11,7 @@ src/
   mc5_format.h      # MC5 v2 binary header & zero-sub-scale Q4_ROW/Q3_ROW/Q2_ROW/Q8_ROW layout
   mc5_kernels.h     # ARMv9 SME2 SMOPA, NEON SDOT GEMV, 16-pt NEON QuaRot RHT, fast expf/SwiGLU
   mc5_attn_i8mm.h   # SME2 FMOPA prefill attention, FP16 GQA, 4x3 I8MM SMMLA
-  mc5_kv.h          # Lazy mmap 128K KV cache (q8q4 / q4 / f16) + direct NEON SDOT GQA kernel
+  mc5_kv.h          # Lazy mmap 128K KV cache + dynamic slot pool (q8 / q8q4 / q4 / f16) + NEON SDOT GQA kernel
   mc5_htp.h         # Hexagon v81 HMX NPU backend (Dense+Router+RHT, Mega-Attn, Verify FlashAttn, Ping-Pong MoE)
   mc5_opencl.h      # Optional zero-dependency dlopen Adreno 840 OpenCL backend (48MB staging + fused SwiGLU+RHT512)
   mc5_server.h      # Zero-dependency OpenAI + Anthropic HTTP/1.1 + SSE + XML tool_use + KV reuse + adaptive spec-decode
@@ -66,7 +66,7 @@ make hybrid NDK_LLVM=<ndk_llvm> GGML_INC=<ggml_inc> GGML_LIB=<ggml_lib>
 ### Required Verification After Engine / Kernel Changes
 Never claim an optimization works based on synthetic tokens alone. Always verify on real prompts:
 1. **Exact Code-Edit Speculative Decode Parity**: Verify numbers (`8080`, `5000`, `1048576`), formatting, and acceptance rate with `--spec ngram --draft-k 15`.
-2. **Long-Context Recall**: Verify needle-in-a-haystack recall at `>= 16K` tokens with `-c 131072 --kv-type q8q4` (and `q4`).
+2. **Long-Context Recall**: Verify needle-in-a-haystack recall at `>= 16K` tokens with `-c 131072 --kv-type q8` (and `q8q4` / `q4`).
 3. **HTTP API Smoke Test**: Verify `/health`, `/v1/models`, `/v1/messages/count_tokens`, OpenAI SSE, Anthropic `tool_use` + `tool_result` SSE (KV prefix reuse).
 4. **Phone Health Check**: Confirm `Cpus_allowed_list: 0-5`, idle CPU `< 1%` (`0.0%`), `VmRSS`, and `majflt`.
 

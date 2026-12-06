@@ -66,13 +66,25 @@ Hidden target `SECRET_DEPLOY_TOKEN = "ORION-8492-DELTA"` placed at ~30% depth in
 
 ---
 
-## 5. Real-World Claude Code Stress Test & Thermal Limits (Honest Findings)
+## 5. Recommended `Q4_ROW + Q8_0 KV` Quality & Real Coding-Agent Verification
 
-When connected to a real **Claude Code** session on a passively cooled OnePlus 15 (no external cooler):
+### Quantization Quality A/B Test (Pure CPU Reference & NPU `mc5_hybrid`)
+
+| Preset | File Size | `写个快排` (17-tok prompt) | Pi 1.7K Sys Prompt + Tools | 1023-tok Decode (`--ram-mb 2800`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **`q4`** (Rec., `cos=0.9941`) | 7.45 GB | **3 clean Python versions + complexity table + Timsort Q&A** | **Coherent, valid `bash` tool call** | **18.44 tok/s** (zero loops) |
+| `q3` (`cos=0.9797`) | 5.67 GB | Clean code, slightly verbose across languages | Coherent, valid `bash` tool call | 13.21 tok/s (`Q3_ROW` unpack slower) |
+| `q25h` (`gu=Q2, dn=Q4`) | 5.40 GB | Hallucinates author + infinite repetition loop | Unstable | Loops |
+| `q25` (`gu=Q2, dn=Q3`) | 4.80 GB | Infinite section repetition (`2.1 -> 2.2 -> ...`) | Hallucinated URL + loops | Loops |
+
+### Live End-to-End Pi Agent & KV Prefix Reuse Telemetry (`q4`, `kv=q8`, `127.0.0.1:18080`)
+
 ```text
-POST /v1/messages | in=26656 (reuse=21, pp=26635 @ 199.5 t/s) | out=27  @ 2.1 t/s | tools=1
-POST /v1/messages | in=28488 (reuse=34, pp=28454 @ 104.3 t/s) | out=194 @ 4.7 t/s | tools=0 [REP-LOOP-STOP]
+[mc5-idle] Auto-reloaded model + HTP0 in 2.69s (VmRSS=2937 MB)
+[http] POST /v1/chat/completions | slot=0/1 kv=25.1/1536MB | in=1710 (reuse=0,    pp=1710 @ 352.8 t/s) | out=20  @  7.9 t/s | tools=0
+[http] POST /v1/chat/completions | slot=0/1 kv=25.7/1536MB | in=1748 (reuse=1730, pp=18   @  21.3 t/s) | out=21  @  9.2 t/s | tools=1
+[http] POST /v1/chat/completions | slot=0/1 kv= 4.3/1536MB | in=163  (reuse=0,    pp=163  @  54.2 t/s) | out=130 @ 23.3 t/s | tools=0
 ```
-- Tool calling (`tools=1`), idle unload (`VmRSS=5 MB, DSP=0 MB`), transparent auto-reload (`4.17s`), and repetition-loop breaking (`[REP-LOOP-STOP]`) all functioned as designed.
-- **Bottleneck**: Dynamic system headers in Claude Code invalidated KV prefix reuse (`reuse=34 / 28,488`), forcing back-to-back ~27K–28K prefills (~7 minutes of continuous ~10–14W NPU + LPDDR5X load), which exceeds a passively cooled phone's ~4–5W sustained thermal dissipation envelope and triggers Android thermal protection.
-- **Takeaway**: SnapMoE is well-suited as an **engineering demo, NPU/MoE reference implementation, and short-burst offline assistant**, rather than a sustained bare-phone daily replacement for heavy cloud-scale coding agents.
+
+- **Prefix Reuse Upgrade**: Static-first prompt normalization + dynamic KV slot pooling lifted multi-turn KV prefix reuse from **`0.1%`** (`reuse=34 / 28,488` on raw Claude Code requests before normalization) to **`95.7%`** (Claude Code synthetic multi-turn with rotating `cch=`, shuffled tools, and interleaved title requests) and **`99.0%`** (`1730 / 1748` on live Pi Agent Turn 2).
+- **Thermal Reality on Passively Cooled Phones**: While SnapMoE now genuinely runs end-to-end coding agent sessions cleanly (verified live in Pi Agent), smartphone thermal physics still apply — sustained multi-turn NPU + LPDDR5X inference draws `~10–14W` against a bare phone's `~4–5W` passive dissipation limit. Short-to-medium sessions and intermittent offline use run smoothly (with `--idle-unload 180` dropping idle power to zero), whereas continuous heavy agent loops without an external cooler will still heat up the device and trigger thermal throttling / protection.

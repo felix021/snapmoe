@@ -2,14 +2,14 @@
 
 [English](README.md) | [中文](README_CN.md)
 
-> **NPU-first minimal MoE inference engine for Snapdragon phones — 875 tok/s prefill, 62–80 tok/s speculative decode, 128K lazy quantized KV (`Q8_0/Q4_0`), 0% prime-core CPU, OpenAI & Anthropic API ready for Claude Code / Pi Agent.**
+> **NPU-first minimal MoE inference engine for Snapdragon phones — up to 875 tok/s prefill, 128K lazy quantized KV (`Q8_0/Q4_0`), 95–99% multi-turn KV prefix reuse, 0% prime-core CPU, OpenAI & Anthropic API verified with Pi Agent & Claude Code.**
 
 SnapMoE is a lightweight, standalone C++17 inference engine built for running sparse Mixture-of-Experts LLMs (currently **MiniCPM5-15B-A2.5B**, 28L / 160 experts / top-16) directly on flagship Snapdragon Android phones (tested on **OnePlus 15 / SM8850**: Oryon Gen 3 CPU + Hexagon v81 HMX NPU + Adreno 840 GPU).
 
-> **Scope & Real-World Thermal Reality (Demo / Research Reference)**
-> This project is an **engineering proof-of-concept and reference demo** exploring how far a flagship Snapdragon NPU (Hexagon v81 HMX) can push a 15B-A2.5B MoE model on a smartphone.
-> - **What works well**: Offline short-to-medium interactive Q&A, quick single-file code edits (`2K–4K` context), KV/NPU architecture benchmarking, and burst usage with zero idle overhead (`--idle-unload` drops standby to `~5–40 MB` RAM and `0 MB` DSP).
-> - **Where bare phones hit physics**: Heavy multi-turn agentic workflows like **Claude Code** routinely send `26K–28K+` token prompts whose dynamic system headers invalidate KV prefix caching (`reuse=34 / 28,488`), causing consecutive minutes of full-power NPU + LPDDR5X load (`~10–14W` vs. a passively cooled phone's `~4–5W` sustained thermal budget). On a bare daily-driver phone without active cooling (e.g., semiconductor phone cooler), sustained Claude Code sessions will trigger Android thermal throttling / overheating protection — treat this engine as a **research demo and short-burst offline reference**, not a daily bare-phone Claude Code replacement.
+> **Real-World Usability & Thermal Reality**
+> With **`Q4_ROW + RHT`** weights (`cos=0.9941`), **`Q8_0` KV cache**, and **static-first prompt normalization + dynamic KV slot pooling (`95.7%–99.0%` prefix reuse)**, SnapMoE **genuinely runs end-to-end coding agent sessions (Pi Agent / OpenAI & Anthropic API)** on a Snapdragon phone — coherent answers, reliable tool calling, zero repetition loops, and `2.7s` auto-reload from zero-power standby (`~5–40 MB` RAM, `0 MB` DSP).
+> - **What works well**: Real multi-turn **Pi Coding Agent** sessions, offline Q&A, quick code generation/edits, tool-calling demos, and burst on-demand usage with zero idle drain (`--idle-unload 180`).
+> - **Thermal caveat on passively cooled phones**: Even with high KV prefix reuse, a smartphone's passive cooling budget (`~4–5W` sustained) is still far below peak NPU + LPDDR5X inference draw (`~10–14W`). Short-to-medium sessions work smoothly, but running long back-to-back agentic loops (especially `26K+` Claude Code sessions) on a bare daily-driver phone without active cooling (e.g., a semiconductor cooler) will still heat up the device and trigger Android thermal throttling / overheating protection. Treat it as a **working mobile/offline assistant and NPU engineering reference**, not an all-day bare-phone workstation replacement.
 
 ---
 
@@ -45,13 +45,14 @@ All `mc5_hybrid` results measured on real hardware with **Prime cores `cpu6..7` 
 
 | Workload | Model / Config | Measured Speed | Memory (`VmRSS`) | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **Prefill (Real 2.3K Code + CN)** | `q2_rht`, `--exp-mass 0.85` | **875.6 tok/s** | 3.68 GB | Accurate source Q&A |
-| **Prefill (Exact `top-16`, `B=3072`)** | `q2_rht`, `--exp-mass 1.0` | **811.9 tok/s** | 3.65 GB | Full exact 16/16 experts |
-| **Prefill (Real 2.3K Code + CN)** | `q25`, `--exp-mass 0.88` | **637.0 tok/s** | 3.66 GB | Best CN & tool-use quality |
-| **Speculative Decode (Code Edit, CLI)** | `q2_rht`, `--spec ngram -k 15` | **80.0 tok/s** | 3.52 GB | 95.3% acc, `12.68 tok/step`, exact match |
-| **Speculative Decode (Code Edit, HTTP SSE)** | `q25`, `--spec ngram -k 15` | **62.4 tok/s** | 3.74 GB | Live streaming over HTTP, exact match |
+| **Pi Agent Turn 1 (1.7K Sys + Tools)** | `q4` (Rec.), `--kv-type q8` | **353–389 tok/s** prefill | 2.97 GB | Coherent response, zero hallucination |
+| **Pi Agent Turn 2 (Tool Calling, HTTP)** | `q4`, `q8` KV, `--spec ngram` | **3.04 s** total (`pp=18`) | 2.97 GB | **99.0% KV prefix hit** (`1730/1748`), valid `bash` tool call |
+| **Code Generation (1,023 tok, Quicksort)** | `q4`, `q8` KV, `--spec ngram` | **18.4 tok/s** | 2.97 GB base | 3 versions + complexity table, zero loops (+40% vs `q3`) |
+| **Code Edit (HTTP, 130 tok, cold cache)** | `q4`, `q8` KV, `--spec ngram` | **23.3 tok/s** | 2.94 GB base | Auto-reloaded from idle standby in **2.69 s** |
+| **Prefill Peak (Real 2.3K Code + CN)** | `q2_rht`, `--exp-mass 0.85` | **875.6 tok/s** | 3.68 GB | Peak throughput reference (`B=3072` top-16: **811.9 tok/s**) |
+| **Speculative Decode Peak (Code Edit)** | `q2_rht` / `q25`, `-k 15` | **80.0 / 62.4 tok/s** | 3.52–3.74 GB | CLI (95.3% acc) / HTTP SSE peak throughput reference |
 | **16.8K Needle-in-a-Haystack (`ctx=128K`)** | `q25`, `--kv-type q8q4` | **374.9 / 9.96 tok/s** | 2.78→3.52 GB | **100% exact recall** (`ORION-8492-DELTA`) |
-| **Idle Persistent Daemon (`ctx=128K`)** | `q25`, port `18080` | **0.0% CPU / 0% GPU** | 3.06 GB (zram-friendly) | `cpus=0-5`, `8/8` API tests passed |
+| **Idle Persistent Daemon (`ctx=128K`)** | `q4`, `--idle-unload 180` | **0.0% CPU / 0% GPU** | **5–40 MB** (0 MB DSP) | `cpus=0-5`, `2.69 s` auto-reload on next chat |
 
 See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete breakdown and telemetry.
 
@@ -144,7 +145,7 @@ Copy `scripts/android/mc5_service.sh`, `scripts/android/mc5_supervisor.sh`, and 
 
 ## Documentation
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — NPU-first hybrid architecture, HTP0 graph fusion, 128K lazy `q8q4` KV design, and daily-driver scheduling
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — NPU-first hybrid architecture, HTP0 graph fusion, 128K lazy `q8` KV & dynamic slot pool, and daily-driver scheduling
 - [docs/MODELS.md](docs/MODELS.md) — How to obtain MiniCPM5-15B-A2.5B GGUF weights, convert to `.mc5`, and choose quantization presets
 - [docs/BUILD_AND_DEPLOY.md](docs/BUILD_AND_DEPLOY.md) — Build instructions, Hexagon runtime setup, and Magisk persistent daemon deployment
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Reproducible real-device benchmarks & CPU/GPU/NPU/RAM/thermal telemetry
