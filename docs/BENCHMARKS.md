@@ -61,5 +61,18 @@ Hidden target `SECRET_DEPLOY_TOKEN = "ORION-8492-DELTA"` placed at ~30% depth in
 | **Mid-Core CPU (`cpu0..5`)** | **0.0%** (0 ticks / 2s) | ~477% / 600% during burst; drops back to **0.0%** immediately after reply |
 | **Adreno 840 GPU** | **0%** (`gpubusy: 0/0`, `222 MHz`) | **0%** (`gpubusy: 0/0`, `222 MHz`) |
 | **Hexagon v81 NPU** | `779.9 MB / 3,180 MB` DSP vmem | Burst HMX execution (`Dense + Router + FlashAttn + MoE`) |
-| **Host RAM (`VmRSS`)** | `3,061 MB` (presses down to `< 600 MB` in zram when idle) | `3,091 MB` (short chat) / `3,524 MB` (16.8K active context) |
-| **Battery Thermal Delta** | `39.1°C` (fresh) / `42.2°C` (post-3×16.8K stress) | `+0.0°C` to `+0.2°C` across full API suite |
+| **Host RAM (`VmRSS`)** | `3,061 MB` (`5–40 MB`, `0 MB` Swap/DSP after `--idle-unload`) | `3,091 MB` (short chat) / `3,524 MB` (16.8K active context) |
+| **Battery Thermal Delta** | `39.1°C` (fresh) / `42.2°C` (post-3×16.8K stress) | `+0.0°C` to `+0.2°C` on short API bursts; **hits thermal protection (`>43°C+`) under multi-minute 26K–28K Claude Code loops** |
+
+---
+
+## 5. Real-World Claude Code Stress Test & Thermal Limits (Honest Findings)
+
+When connected to a real **Claude Code** session on a passively cooled OnePlus 15 (no external cooler):
+```text
+POST /v1/messages | in=26656 (reuse=21, pp=26635 @ 199.5 t/s) | out=27  @ 2.1 t/s | tools=1
+POST /v1/messages | in=28488 (reuse=34, pp=28454 @ 104.3 t/s) | out=194 @ 4.7 t/s | tools=0 [REP-LOOP-STOP]
+```
+- Tool calling (`tools=1`), idle unload (`VmRSS=5 MB, DSP=0 MB`), transparent auto-reload (`4.17s`), and repetition-loop breaking (`[REP-LOOP-STOP]`) all functioned as designed.
+- **Bottleneck**: Dynamic system headers in Claude Code invalidated KV prefix reuse (`reuse=34 / 28,488`), forcing back-to-back ~27K–28K prefills (~7 minutes of continuous ~10–14W NPU + LPDDR5X load), which exceeds a passively cooled phone's ~4–5W sustained thermal dissipation envelope and triggers Android thermal protection.
+- **Takeaway**: SnapMoE is well-suited as an **engineering demo, NPU/MoE reference implementation, and short-burst offline assistant**, rather than a sustained bare-phone daily replacement for heavy cloud-scale coding agents.

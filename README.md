@@ -2,7 +2,12 @@
 
 > **NPU-first minimal MoE inference engine for Snapdragon phones — 875 tok/s prefill, 62–80 tok/s speculative decode, 128K lazy quantized KV (`Q8_0/Q4_0`), 0% prime-core CPU, OpenAI & Anthropic API ready for Claude Code / Pi Agent.**
 
-SnapMoE is a lightweight, standalone C++17 inference engine built for running sparse Mixture-of-Experts LLMs (currently **MiniCPM5-15B-A2.5B**, 28L / 160 experts / top-16) directly on flagship Snapdragon Android phones (tested on **OnePlus 15 / SM8850**: Oryon Gen 3 CPU + Hexagon v81 HMX NPU + Adreno 840 GPU) **without disrupting daily phone usage**.
+SnapMoE is a lightweight, standalone C++17 inference engine built for running sparse Mixture-of-Experts LLMs (currently **MiniCPM5-15B-A2.5B**, 28L / 160 experts / top-16) directly on flagship Snapdragon Android phones (tested on **OnePlus 15 / SM8850**: Oryon Gen 3 CPU + Hexagon v81 HMX NPU + Adreno 840 GPU).
+
+> **Scope & Real-World Thermal Reality (Demo / Research Reference)**
+> This project is an **engineering proof-of-concept and reference demo** exploring how far a flagship Snapdragon NPU (Hexagon v81 HMX) can push a 15B-A2.5B MoE model on a smartphone.
+> - **What works well**: Offline short-to-medium interactive Q&A, quick single-file code edits (`2K–4K` context), KV/NPU architecture benchmarking, and burst usage with zero idle overhead (`--idle-unload` drops standby to `~5–40 MB` RAM and `0 MB` DSP).
+> - **Where bare phones hit physics**: Heavy multi-turn agentic workflows like **Claude Code** routinely send `26K–28K+` token prompts whose dynamic system headers invalidate KV prefix caching (`reuse=34 / 28,488`), causing consecutive minutes of full-power NPU + LPDDR5X load (`~10–14W` vs. a passively cooled phone's `~4–5W` sustained thermal budget). On a bare daily-driver phone without active cooling (e.g., semiconductor phone cooler), sustained Claude Code sessions will trigger Android thermal throttling / overheating protection — treat this engine as a **research demo and short-burst offline reference**, not a daily bare-phone Claude Code replacement.
 
 ---
 
