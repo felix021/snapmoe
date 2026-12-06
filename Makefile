@@ -1,0 +1,53 @@
+# SnapMoE Makefile — Hexagon NPU-First Hybrid + ARMv9 SME2 CPU + GGUF->MC5 Converter
+BUILD_DIR ?= build
+SRC_DIR   := src
+
+CXX_STD ?= g++ -std=c++17 -O3 -pthread
+CXX_SME ?= clang -x c++ -std=c++17 -march=armv9-a+sme+i8mm+dotprod+fp16 -O3 -pthread
+
+# Android NDK & ggml Hexagon SDK paths (override via environment or make variables)
+NDK_LLVM       ?= /opt/android-sdk/ndk/28.0.13004108/toolchains/llvm/prebuilt/linux-x86_64
+NDK_RES        := $(shell ls -d $(NDK_LLVM)/lib/clang/* 2>/dev/null | head -n 1)
+GGML_INC       ?= third_party/npu_inc
+GGML_LIB       ?= third_party/npu_libs
+CLANG_NEON_INC ?= third_party/clang16_neon
+NEON_FLAG      := $(if $(wildcard $(CLANG_NEON_INC)/arm_neon.h),-I$(CLANG_NEON_INC),)
+
+ADB     ?= adb
+DEV_DIR ?= /data/local/tmp/snapmoe
+
+HEADERS_COMMON := $(SRC_DIR)/mc5_format.h $(SRC_DIR)/mc5_kernels.h $(SRC_DIR)/mc5_attn_i8mm.h $(SRC_DIR)/mc5_server.h
+HEADERS_HYBRID := $(HEADERS_COMMON) $(SRC_DIR)/mc5_htp.h $(SRC_DIR)/mc5_kv.h $(SRC_DIR)/mc5_opencl.h
+
+.PHONY: all converter cpu hybrid push-hybrid clean
+
+all: converter cpu
+
+$(BUILD_DIR):
+	@mkdir -p $(BUILD_DIR)
+
+converter: $(BUILD_DIR)/gguf_to_mc5
+$(BUILD_DIR)/gguf_to_mc5: $(SRC_DIR)/gguf_to_mc5.cpp $(SRC_DIR)/mc5_format.h | $(BUILD_DIR)
+	$(CXX_STD) -I$(SRC_DIR) $(SRC_DIR)/gguf_to_mc5.cpp -o $@ -lm
+
+cpu: $(BUILD_DIR)/mc5_engine
+$(BUILD_DIR)/mc5_engine: $(SRC_DIR)/mc5_engine.cpp $(HEADERS_COMMON) | $(BUILD_DIR)
+	$(CXX_SME) -I$(SRC_DIR) $(SRC_DIR)/mc5_engine.cpp -o $@ -lstdc++ -lm
+
+hybrid: $(BUILD_DIR)/mc5_hybrid
+$(BUILD_DIR)/mc5_hybrid: $(SRC_DIR)/mc5_hybrid.cpp $(HEADERS_HYBRID) | $(BUILD_DIR)
+	clang -x c++ -std=c++17 --target=aarch64-linux-android35 -march=armv8.6-a+i8mm+dotprod+fp16 \
+		$(NEON_FLAG) --sysroot=$(NDK_LLVM)/sysroot -resource-dir=$(NDK_RES) \
+		-rtlib=compiler-rt -unwindlib=libunwind -fuse-ld=lld -O3 -Wall -Wno-unused-function \
+		-I$(SRC_DIR) -I$(GGML_INC) $(SRC_DIR)/mc5_hybrid.cpp \
+		-L$(GGML_LIB) -lggml -lggml-base -lc++_static -lc++abi -ldl -lm \
+		-Wl,-rpath,\$$ORIGIN/../lib -o $@
+
+push-hybrid: hybrid
+	$(ADB) shell "mkdir -p $(DEV_DIR)/bin"
+	$(ADB) push $(BUILD_DIR)/mc5_hybrid $(DEV_DIR)/bin/mc5_hybrid.new
+	$(ADB) shell "chmod +x $(DEV_DIR)/bin/mc5_hybrid.new && mv -f $(DEV_DIR)/bin/mc5_hybrid.new $(DEV_DIR)/bin/mc5_hybrid"
+	$(ADB) shell "su -c '[ -d /data/adb/mc5/bin ] && cp -f $(DEV_DIR)/bin/mc5_hybrid /data/adb/mc5/bin/mc5_hybrid.new && chmod 755 /data/adb/mc5/bin/mc5_hybrid.new && mv -f /data/adb/mc5/bin/mc5_hybrid.new /data/adb/mc5/bin/mc5_hybrid || true'"
+
+clean:
+	rm -rf $(BUILD_DIR)

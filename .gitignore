@@ -1,0 +1,47 @@
+# Compiled binaries & build artifacts
+/build/
+/mc5_hybrid
+/mc5_engine
+/gguf_to_mc5
+/snapmoe
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.out
+*.new
+
+# Model weights & quantized caches (NEVER commit)
+*.mc5
+*.gguf
+*.ggml
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+models/
+weights/
+
+# External prebuilt NPU/toolchain headers & libraries
+third_party/
+
+# Runtime logs, pids, local configs, and temp files
+*.log
+*.pid
+*.tmp
+*.bak
+*.bak-*
+config.env
+.env
+.env.local
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+.vscode/
+.idea/

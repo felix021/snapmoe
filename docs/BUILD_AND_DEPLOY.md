@@ -1,0 +1,107 @@
+# Building & Deploying SnapMoE
+
+---
+
+## 1. Build the GGUF → MC5 Converter (Any Linux Host)
+
+```bash
+make converter
+# Produces: ./build/gguf_to_mc5
+```
+
+Requirements: `g++` (C++17), `pthreads`. Zero third-party libraries.
+
+---
+
+## 2. Build the Pure-CPU ARMv9 SME2+I8MM Engine
+
+On an ARMv9 Linux host / Android Linux chroot with `clang` supporting `+sme+i8mm+dotprod+fp16`:
+
+```bash
+make cpu
+# Produces: ./build/mc5_engine (~380 KB single binary)
+```
+
+Run directly:
+```bash
+./build/mc5_engine -m ./models/minicpm5_v2_q25.mc5 --serve --port 18080 -c 8192 --threads 6 --spec ngram --draft-k 7
+```
+
+---
+
+## 3. Cross-Compile the Hexagon v81 NPU-First Hybrid Engine (`mc5_hybrid`)
+
+### Prerequisites
+1. **Android NDK r28+** (LLVM `aarch64-linux-android35` sysroot & `clang` resource dir).
+2. **`ggml` Hexagon backend headers & shared libraries** built from `llama.cpp` with Hexagon HTP v81 support (`-DGGML_HEXAGON=ON`):
+   - Headers (`GGML_INC`): `ggml.h`, `ggml-backend.h`, `ggml-alloc.h`, `ggml-cpu.h`, `ggml-opt.h`
+   - Link libraries (`GGML_LIB`): `libggml.so`, `libggml-base.so`
+   - Device runtime libraries (pushed to `<DEV_DIR>/lib/` on Android):
+     - `libggml.so`
+     - `libggml-base.so`
+     - `libggml-cpu.so`
+     - `libggml-hexagon.so`
+     - `libggml-htp-v81.so` (or matching Hexagon arch skeleton for your SoC)
+     - `libggml-opencl.so` (if linked by `libggml.so`)
+
+### Compile & Push
+```bash
+make hybrid \
+    NDK_LLVM=/opt/android-sdk/ndk/28.0.13004108/toolchains/llvm/prebuilt/linux-x86_64 \
+    GGML_INC=/path/to/ggml/include \
+    GGML_LIB=/path/to/ggml-hexagon/lib
+
+# Push binary atomically to Android
+make push-hybrid ADB="adb -s <device-serial>" DEV_DIR=/data/local/tmp/snapmoe
+```
+
+### Foreground Launch
+```bash
+ADB="adb -s <device-serial>" \
+DEV_DIR=/data/local/tmp/snapmoe \
+MODEL_PATH=/data/local/tmp/snapmoe/models/minicpm5_v2_q25.mc5 \
+./scripts/serve_hybrid.sh --port 18080 --ctx 131072 --kv-type q8q4 --ram-mb 2800
+```
+
+---
+
+## 4. Persistent Boot Auto-Start on Rooted Android (Magisk `service.d`)
+
+Installing the runtime under `/data/adb/mc5/` (~42 MB) makes the daemon immune to `/data/local/tmp` cleanup and starts automatically on every reboot:
+
+```bash
+# 1. Create permanent runtime directory on Android and copy binary + Hexagon libs
+adb shell "su -c 'mkdir -p /data/adb/mc5/bin /data/adb/mc5/lib /data/adb/mc5/models'"
+adb push build/mc5_hybrid /data/local/tmp/mc5_hybrid
+adb shell "su -c 'mv /data/local/tmp/mc5_hybrid /data/adb/mc5/bin/mc5_hybrid && chmod 755 /data/adb/mc5/bin/mc5_hybrid'"
+# Copy libggml*.so and libggml-htp-v81.so into /data/adb/mc5/lib/
+
+# 2. Install boot script, watchdog supervisor, and config
+adb push scripts/android/mc5_service.sh /data/local/tmp/
+adb push scripts/android/mc5_supervisor.sh /data/local/tmp/
+adb push scripts/android/config.env.example /data/local/tmp/
+adb shell "su -c '
+  mv /data/local/tmp/mc5_service.sh /data/adb/service.d/mc5_server.sh
+  mv /data/local/tmp/mc5_supervisor.sh /data/adb/mc5/mc5_supervisor.sh
+  mv /data/local/tmp/config.env.example /data/adb/mc5/config.env
+  chmod 755 /data/adb/service.d/mc5_server.sh /data/adb/mc5/mc5_supervisor.sh
+  chmod 644 /data/adb/mc5/config.env
+'"
+
+# 3. Edit /data/adb/mc5/config.env to point MODEL= to your .mc5 path, then start:
+./scripts/mc5ctl.sh start
+./scripts/mc5ctl.sh status
+```
+
+### Connecting Clients
+- **Claude Code (Anthropic API)**:
+  ```bash
+  export ANTHROPIC_BASE_URL=http://127.0.0.1:18080
+  export ANTHROPIC_API_KEY=local-snapmoe
+  claude --model minicpm5-15b-a2.5b
+  ```
+- **OpenAI-Compatible Clients / Pi Agent**:
+  - Base URL: `http://127.0.0.1:18080/v1` (use `127.0.0.1`, not `localhost`, to avoid IPv6 `::1` mismatches)
+  - Model ID: `minicpm5-15b-a2.5b`
+  - API Key: any non-empty string
+- **LAN / Cross-Device Access**: Change `HOST=0.0.0.0` in `/data/adb/mc5/config.env` (or forward port `18080` via `adb forward tcp:18080 tcp:18080` / SSH tunnel) and run `./scripts/mc5ctl.sh restart`.
