@@ -1,5 +1,7 @@
 # SnapMoE
 
+[English](README.md) | [中文](README_CN.md)
+
 > **NPU-first minimal MoE inference engine for Snapdragon phones — 875 tok/s prefill, 62–80 tok/s speculative decode, 128K lazy quantized KV (`Q8_0/Q4_0`), 0% prime-core CPU, OpenAI & Anthropic API ready for Claude Code / Pi Agent.**
 
 SnapMoE is a lightweight, standalone C++17 inference engine built for running sparse Mixture-of-Experts LLMs (currently **MiniCPM5-15B-A2.5B**, 28L / 160 experts / top-16) directly on flagship Snapdragon Android phones (tested on **OnePlus 15 / SM8850**: Oryon Gen 3 CPU + Hexagon v81 HMX NPU + Adreno 840 GPU).
