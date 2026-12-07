@@ -128,3 +128,14 @@ All tests below ran on **OnePlus 15 (SM8850)** after `sync; echo 3 > /proc/sys/v
 | **Math `--chat`** (`fast`, 256 tok) | **Strict 4 GB** (`384M`) | **New Full Suite** | **`71.4%`** | **`4.65`** | **`15.57 tok/s`** | `50 / 3 (0) / 1 / dyn=6` | **`4,083 MB`** (`Swap=0`, `≤ 4,096 MB`) |
 | **English Prose** (`fast`, 192 tok) | 6 GB | Static `conf=0.50` | `48.8%` | `2.65` | `10.68 tok/s` | — | `5,395 MB` (`Swap=0`) |
 | **English Prose** (`fast`, 192 tok) | 6 GB | **New Full Suite** | `37.1–42.8%` | `2.42–2.70` | `9.45–10.44 tok/s` | `64 / 12 (4) / 1 / dyn=13` (**33.3% B-win**) | `5,397 MB` (`Swap=0`) |
+
+### Live Pi Agent HTTP/SSE Tool-Calling Telemetry (`qwen4_lamq --serve -c 65536`, `127.0.0.1:18081`)
+
+```text
+[lamq-http] Listening on http://127.0.0.1:18081 (alias=qwen4-35b-a3b ctx=65536 sys_ckpt=1 policy=1 tree=1)
+[http] POST /v1/chat/completions | in=1356 (reuse=0, pp=1356 @ 105.9 t/s) | out=197 @ 12.7 t/s | spec=156/288 | tools=1 | finish=tool_calls | VmRSS=3440MB TotalPhys=5770MB
+[http] POST /v1/chat/completions | in=1596 (reuse=1335, pp=261 @ 94.6 t/s) | out=212 @ 16.6 t/s | spec=171/215 | tools=0 | finish=stop | VmRSS=3157MB TotalPhys=5487MB
+```
+
+- Turn 1 invoked the Pi Agent `write` tool cleanly to create `qsort.py` (bug-free 3-way quicksort) and snapshotted the static 1,335-token system+tools GDN+PLE+QSA state (~63 MB).
+- Turn 2 reused **83.6% (`1,335 / 1,596`)** of the prompt directly from the System-Prompt Checkpoint, hitting **`16.6 tok/s`** live SSE (`79.5%` DFlash2 acceptance) at **`5,487 MB` TotalPhys (`Swap=0`)**.

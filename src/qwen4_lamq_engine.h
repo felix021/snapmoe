@@ -868,6 +868,39 @@ public:
         return lsmall[l].router_active_f16.data();
     }
 
+    struct StateCheckpoint {
+        int pos = 0;
+        std::vector<int32_t> tokens;
+        std::vector<std::vector<float>> gdn_state;
+        std::vector<std::vector<float>> gdn_conv;
+        std::vector<float> ple_conv;
+        int64_t ple_ctx[2] = {0, 0};
+        std::vector<float> qsa_tail_raw;
+    };
+
+    void save_checkpoint(StateCheckpoint & ck, const std::vector<int32_t> & toks) const {
+        ck.pos = pos_;
+        ck.tokens = toks;
+        ck.gdn_state = gdn_state_;
+        ck.gdn_conv = gdn_conv_;
+        ck.ple_conv = ple_conv_;
+        ck.ple_ctx[0] = ple_ctx_[0];
+        ck.ple_ctx[1] = ple_ctx_[1];
+        ck.qsa_tail_raw = qsa_tail_raw_;
+    }
+
+    void restore_checkpoint(const StateCheckpoint & ck) {
+        pos_ = ck.pos;
+        gdn_state_ = ck.gdn_state;
+        gdn_conv_ = ck.gdn_conv;
+        ple_conv_ = ck.ple_conv;
+        ple_ctx_[0] = ck.ple_ctx[0];
+        ple_ctx_[1] = ck.ple_ctx[1];
+        qsa_tail_raw_ = ck.qsa_tail_raw;
+        spec_active_ = false;
+        spec_tree_split_ = 0;
+    }
+
     void reset_state() {
         pos_ = 0;
         spec_active_ = false;

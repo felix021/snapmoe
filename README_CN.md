@@ -18,7 +18,7 @@ SnapMoE 是一个轻量、零框架臃肿的独立 C++17/C++20 推理引擎，�
 | 模型 | 架构规格 | 对应引擎 | 权重格式 | 物理内存占用（`VmRSS + DSP`） | 最大上下文 | 适用场景 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **[MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF)** | 28 层（1 Dense + 27 MoE），160 专家 / top-16 + 1 共享，GQA 16:1 | `mc5_hybrid`（NPU+CPU）<br>`mc5_engine`（纯 CPU） | MC5 v2（`.mc5`），由标准 GGUF 转换 | `3.7–7.6 GB`（`--ram-mb` 按档可调） | **128K**（`q8`/`q8q4`/`q4` 懒分配 KV） | **日常常驻 OpenAI / Anthropic HTTP 服务**，Pi Agent / Claude Code 编码代理，零功耗待机 |
-| **[Qwen4-35B-A3B LookAtMyQuant 3.5–10.6 GB](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB)** | 40 层混合 MoE（30 层 Gated DeltaNet + 10 层 Full-Attn 带原生 QSA 稀疏索引 + 1.6 亿行 PLE），256 专家 / top-8 | `qwen4_lamq`（NPU+CPU+O_DIRECT） | LAMQ SafeTensors + `O_DIRECT` `ple_ngram.bin` + 冷热 Trellis 专家 | **严格 ≤ 4.0 GB**（`4,054–4,083 MB`，`Swap=0`）或 **~5.4 GB**（6 GB 提速档） | **64K–128K**（`q8q4`/`q4` 懒分配 KV + QSA 2,048 封顶） | **超低内存跑 35B MoE**（8–16 GB 手机可跑，`214 t/s` Prefill、`15.6–25.6 t/s` 投机解码） |
+| **[Qwen4-35B-A3B LookAtMyQuant 3.5–10.6 GB](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB)** | 40 层混合 MoE（30 层 Gated DeltaNet + 10 层 Full-Attn 带原生 QSA 稀疏索引 + 1.6 亿行 PLE），256 专家 / top-8 | `qwen4_lamq`（NPU+CPU+HTTP） | LAMQ SafeTensors + `O_DIRECT` `ple_ngram.bin` + 冷热 Trellis 专家 | **严格 ≤ 4.0 GB**（`4,054–4,083 MB`，`Swap=0`）或 **~5.4 GB**（6 GB 提速档） | **64K–128K**（`q8q4`/`q4` 懒分配 KV + QSA 2,048 封顶） | **满血 256 专家 35B MoE**，支持 `--serve` 真机跑通 Pi Agent 工具调用，`214 t/s` Prefill、`15.6–25.6 t/s` 投机解码 |
 | **[Qwen4-35B-A3B Tarkh-Mobile 96E-Turbo](https://huggingface.co/RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF)** | 40 层混合 MoE 剪枝至 96 专家（`4.74 GiB` 活跃 + `5.36 GiB` Flash PLE） | `qwen4_hybrid`（NPU+CPU+HTTP） | Tarkh-Mobile GGUF + 可选 `qwen4-dflash2-q4.pack` | `~6–8 GB` | **32K–128K** | 直接加载 GGUF 跑 Qwen4-35B-A3B，自带 OpenAI / Anthropic HTTP 服务（已接入 `claude_prompt_norm.h`） |
 
 > **64K / 128K 上下文内存说明（`qwen4_lamq`）**：KV 缓存（`q8q4 = 8.125 KB/tok`，`q4 = 5.625 KB/tok`）与 QSA 池化索引（`~0.35 KB/tok`）均采用 `mmap` 懒分配（**启动多占 0 MB 物理内存**），且 30/40 层 GDN 状态恒定 `O(1)` 不随长度增长。实际写满 64K / 128K 时 KV+QSA 物理内存分别为 `542 MB / 1,084 MB`（`q8q4`）或 `382 MB / 764 MB`（`q4`）：**严格 4 GB 红线内可轻松覆盖 32K**（写满 64K 需切 `q4` 并压缩冷专家缓存），**写满 64K–128K 建议使用 6 GB 内存档位**。
@@ -37,7 +37,7 @@ SnapMoE 是一个轻量、零框架臃肿的独立 C++17/C++20 推理引擎，�
   - 全进程工作线程锁定在中核 **`cpu0..5`**，**Prime 大核 `cpu6..7` 100% 留给 Android 前台 UI 与日常 App**。
   - **待机 `0.0%` CPU & 零功耗自动卸载（`--idle-unload 180`）**、周期复读熔断、SSE 客户端断连即停、默认 `--no-gpu` 零 GPU 抢占。
 - **零依赖 OpenAI & Anthropic HTTP/SSE 服务 + 共享 Claude Code 动态参数规整模块**：
-  - `src/mc5_server.h`（MiniCPM5）与 `src/qwen4_http_server.hpp`（`qwen4_hybrid`）共同复用 **[`src/claude_prompt_norm.h`](src/claude_prompt_norm.h)**：自动剥离 Claude Code 每轮变化的 `x-anthropic-billing-header`（`cch=` 哈希）、遵循 Anthropic `cache_control` 静/动态拆分、将易变日期/`<system-reminder>` 行延后至最新 `user` 消息，并配合按需动态多槽 KV 池把多轮前缀复用率提升至 **`95.7%–99.0%`**。
+  - `src/mc5_server.h`（MiniCPM5）、`src/lamq_http_server.h`（`qwen4_lamq`）与 `src/qwen4_http_server.hpp`（`qwen4_hybrid`）共同复用 **[`src/claude_prompt_norm.h`](src/claude_prompt_norm.h)**：自动剥离 Claude Code 每轮变化的 `x-anthropic-billing-header`（`cch=` 哈希）、遵循 Anthropic `cache_control` 静/动态拆分、将易变日期/`<system-reminder>` 行延后至最新 `user` 消息、支持原生 `<tool_call>` JSON/XML 桥接为 OpenAI `tool_calls` 与 Anthropic `tool_use`；配合动态多槽 KV 池（`mc5_hybrid`，**95.7%–99.0% 复用**）与 63 MB 系统提示词递归状态 Checkpoint（`qwen4_lamq`，跨工具轮次/新会话实测 **83.6%+ KV+GDN 复用**）。
 - **附带纯 CPU ARMv9 SME2 参考引擎**：
   - `src/mc5_engine.cpp`（~380 KB 单文件），无需 Hexagon NPU 库即可在 ARMv9 Linux 环境独立运行 MiniCPM5。
 
@@ -69,6 +69,7 @@ SnapMoE 是一个轻量、零框架臃肿的独立 C++17/C++20 推理引擎，�
 | **8K Prefill（`8,192 tok`, QSA）** | 6 GB (`1792 MB`) | **135.44 tok/s** | — | `~5.4 GB` (`Swap=0`) | 原生 Qwen4 QSA 稀疏注意力（2,048 封顶） |
 | **Python 代码生成（`quicksort`）** | 6 GB (`1792 MB`) | **25.57 tok/s** | `76.4%` (`5.79 tok/step`) | `5,378 MB` (`Swap=0`) | 相对旧静态阈值 `18.59 t/s` **+37.5%**，相对无投机 `8.45 t/s` **3.03×** |
 | **中文技术问答（`stock` router）** | 6 GB (`1792 MB`) | **10.46 tok/s** | `58.6%` (`2.97 tok/step`) | `5,389 MB` (`Swap=0`) | 相对旧静态阈值 `7.64 t/s` **+36.9%**，`dyn_vocab=35`，`tree=7 (b_wins=1)` |
+| **Pi Agent 真机实跑（HTTP SSE, `ctx=64K`）** | 6 GB (`1792 MB`) | **105.9 t/s** pp / **16.6 t/s** dec | `79.5%` (`171/215`) | `5,487 MB` (`Swap=0`) | 原生调用 `write` 工具落盘 `qsort.py`，次轮系统 Checkpoint 复用 **83.6%**（`1335/1596`） |
 
 更多细节（含 MiniCPM5 `Q4` `--ram-mb` 四档扫描、Qwen4 投机解码消融与温控遥测）见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
@@ -171,9 +172,18 @@ export OPENAI_BASE_URL=http://127.0.0.1:18080/v1
 export OPENAI_API_KEY=local-snapmoe
 ```
 
-### 3. 运行 Qwen4-35B-A3B LAMQ（`qwen4_lamq`）严格 4 GB / 6 GB 模式
+### 3. 运行 Qwen4-35B-A3B LAMQ（`qwen4_lamq`）— HTTP 服务或严格 4 GB CLI
 ```bash
-# 严格 <= 4 GB 模式（--cold-cache-mb 384，TotalPhys <= 4,083 MB，Swap=0）
+# 启动 OpenAI & Anthropic HTTP/SSE 服务（64K QSA + 系统提示词 Checkpoint，直连 Pi Agent / Claude Code）
+LD_LIBRARY_PATH=./lib ADSP_LIBRARY_PATH=./lib ./bin/qwen4_lamq \
+    --dir ./models/qwen4-lamq-3.5gb \
+    --tok-gguf ./models/qwen4/Qwen4-35B-A3B-Tarkh-Mobile-96E-Turbo-Q4Core-Q2-PV.gguf \
+    --dflash2 ./models/qwen4/qwen4-dflash2-q4.pack \
+    --htp-lib ./lib --router-mode fast --kv-type q8q4 \
+    --cold-cache-mb 1792 --mid-cores --threads 6 -c 65536 \
+    --serve --host 127.0.0.1 --port 18081 --alias qwen4-35b-a3b
+
+# 严格 <= 4 GB CLI 模式（--cold-cache-mb 384，TotalPhys <= 4,083 MB，Swap=0）
 LD_LIBRARY_PATH=./lib ADSP_LIBRARY_PATH=./lib ./bin/qwen4_lamq \
     --dir ./models/qwen4-lamq-3.5gb \
     --tok-gguf ./models/qwen4/Qwen4-35B-A3B-Tarkh-Mobile-96E-Turbo-Q4Core-Q2-PV.gguf \
@@ -181,8 +191,6 @@ LD_LIBRARY_PATH=./lib ADSP_LIBRARY_PATH=./lib ./bin/qwen4_lamq \
     --htp-lib ./lib --router-mode fast --kv-type q8q4 \
     --cold-cache-mb 384 --threads 6 --chat -n 256 \
     -p "Solve step by step: A train leaves station A at 8:00 AM at 60 km/h..."
-
-# 6 GB 提速模式（将 --cold-cache-mb 改为 1792，代码最高 25.6 tok/s）
 ```
 
 ### 4. 可选：Root 手机 Magisk `service.d` 常驻管理

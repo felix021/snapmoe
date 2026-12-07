@@ -12,6 +12,7 @@
 // ============================================================================
 #include "bpe.hpp"
 #include "gguf.hpp"
+#include "lamq_http_server.h"
 #include "lamq_spec_policy.h"
 #include "pool.hpp"
 #include "qwen4_dflash2.hpp"
@@ -65,7 +66,8 @@ int main(int argc, char ** argv) {
             "  SpecDec  : --drafter <lamq_drafter_dir> (51.9 MB Eagle-3) --spec-k 3\n"
             "             --dflash2 <qwen4-dflash2-q4.pack> (212 MB DFlash2) --draft-conf 0.50 --df2-vocab 32768\n"
             "             --lookup-max-t 32 [--no-policy] [--no-tree] [--no-dyn-vocab]\n"
-            "  Run      : -p <prompt> [--chat] [--think] [-n 128] [-c 4096] [--bench-pp 256]\n",
+            "  Run      : -p <prompt> [--chat] [--think] [-n 128] [-c 4096] [--bench-pp 256]\n"
+            "  Serve    : --serve [--host 127.0.0.1] [--port 18081] [--alias qwen4-35b-a3b] [--no-sys-ckpt]\n",
             argv[0]);
         return 1;
     }
@@ -73,13 +75,15 @@ int main(int argc, char ** argv) {
     std::string model_dir, tok_gguf, drafter_dir, dflash2_path;
     std::string htp_lib = "./lib", cache_path = "/data/local/tmp/npu-fast/lamq_dense_q4.bin";
     std::string router_mode = "fast", kv_type = "q8q4";
+    std::string host = "127.0.0.1", alias = "qwen4-35b-a3b";
     std::string prompt = "Write a clean Python quicksort function with type hints and a short example.";
-    int threads = 6, n_gen = 128, max_ctx = 4096, bench_pp = 0, bench_pp_real = 0;
+    int threads = 6, n_gen = 128, max_ctx = 4096, bench_pp = 0, bench_pp_real = 0, port = 18081;
     int cold_cache_mb = 256, io_threads = 4, htp_moe_b = 16, htp_moe_min_cnt = 4;
     int spec_k = 0, df2_vocab = 32768, lookup_max_t = 32;
     float draft_conf = 0.50f, hot_head_tau = 0.15f;
     bool use_chat = false, use_think = false, mid_cores = false, enable_prefetch = true, enable_qsa = true;
     bool enable_policy = true, enable_tree = true, enable_dyn_vocab = true;
+    bool serve_mode = false, enable_sys_ckpt = true;
     bool spec_k_set = false, build_cache_only = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -114,6 +118,11 @@ int main(int argc, char ** argv) {
         else if (!std::strcmp(argv[i], "--no-policy")) enable_policy = false;
         else if (!std::strcmp(argv[i], "--no-tree")) enable_tree = false;
         else if (!std::strcmp(argv[i], "--no-dyn-vocab")) enable_dyn_vocab = false;
+        else if (!std::strcmp(argv[i], "--serve")) serve_mode = true;
+        else if (!std::strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
+        else if (!std::strcmp(argv[i], "--port") && i + 1 < argc) port = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--alias") && i + 1 < argc) alias = argv[++i];
+        else if (!std::strcmp(argv[i], "--no-sys-ckpt")) enable_sys_ckpt = false;
         else if (!std::strcmp(argv[i], "--build-cache-only")) build_cache_only = true;
     }
 
@@ -543,6 +552,23 @@ int main(int argc, char ** argv) {
             std::fflush(stdout);
         }
         return 0;
+    }
+
+    if (serve_mode) {
+        lamq::LamqHttpServer::Config scfg;
+        scfg.host = host;
+        scfg.port = port;
+        scfg.alias = alias;
+        scfg.spec_k = spec_k;
+        scfg.lookup_max_t = lookup_max_t;
+        scfg.draft_conf = draft_conf;
+        scfg.enable_policy = enable_policy;
+        scfg.enable_tree = enable_tree;
+        scfg.enable_dyn_vocab = enable_dyn_vocab;
+        scfg.default_think = use_think;
+        scfg.enable_sys_ckpt = enable_sys_ckpt && (cold_cache_mb >= 512);
+        lamq::LamqHttpServer server(eng, tok, pool, df2.loaded() ? &df2 : nullptr, scfg);
+        return server.run();
     }
 
     // Standard Chat / Generation
