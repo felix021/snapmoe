@@ -766,7 +766,9 @@ private:
         const bool return_progress = req.get("return_progress") ? req.get("return_progress")->as_bool(false) : false;
         const float temperature = static_cast<float>(req.get("temperature") ? req.get("temperature")->as_num(0.7) : 0.7);
         const float top_p = static_cast<float>(req.get("top_p") ? req.get("top_p")->as_num(0.95) : 0.95);
-        int max_tokens = static_cast<int>(req.get("max_tokens") ? req.get("max_tokens")->as_num(512) : 512);
+        int max_tokens = 4096;
+        if (const auto * mt = req.get("max_completion_tokens")) max_tokens = static_cast<int>(mt->as_num(4096));
+        else if (const auto * mt = req.get("max_tokens"))       max_tokens = static_cast<int>(mt->as_num(4096));
         if (max_tokens < 1) max_tokens = 1;
 
         std::map<int32_t, float> logit_bias;
@@ -1132,14 +1134,21 @@ private:
         auto tg1 = Clock::now();
         const double gen_s = std::max(1e-6, std::chrono::duration<double>(tg1 - tg0).count());
         const double tps = predicted_n / gen_s;
+        const char * fin_reason = (predicted_n >= max_tokens) ? "length" : "stop";
+        const int pp_n = static_cast<int>(total_prompt - cache_n);
+        const double pp_tps = (prompt_ms > 0.0) ? (pp_n * 1000.0 / prompt_ms) : 0.0;
+        std::printf("[http] POST /v1/chat/completions | in=%zu (reuse=%zu, pp=%d @ %.1f t/s) | out=%d/%d @ %.1f t/s | spec=%d/%d | finish=%s\n",
+                    static_cast<size_t>(total_prompt), static_cast<size_t>(cache_n), pp_n, pp_tps,
+                    predicted_n, max_tokens, tps, spec_accepted, spec_drafted, fin_reason);
+        std::fflush(stdout);
 
         if (stream) {
             std::ostringstream fin;
             fin << "data: {\"id\":\"chatcmpl-qc\",\"object\":\"chat.completion.chunk\",\"model\":\""
-                << json_escape(alias_) << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],"
+                << json_escape(alias_) << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" << fin_reason << "\"}],"
                 << "\"usage\":{\"prompt_tokens\":" << total_prompt << ",\"completion_tokens\":" << predicted_n
                 << ",\"total_tokens\":" << (total_prompt + predicted_n) << "},"
-                << "\"timings\":{\"prompt_n\":" << (total_prompt - cache_n)
+                << "\"timings\":{\"prompt_n\":" << pp_n
                 << ",\"prompt_ms\":" << prompt_ms
                 << ",\"cache_n\":" << cache_n
                 << ",\"predicted_n\":" << predicted_n
@@ -1156,10 +1165,10 @@ private:
             if (!full_reasoning.empty()) {
                 resp << ",\"reasoning_content\":\"" << json_escape(full_reasoning) << "\"";
             }
-            resp << "},\"finish_reason\":\"stop\"}],"
+            resp << "},\"finish_reason\":\"" << fin_reason << "\"}],"
                  << "\"usage\":{\"prompt_tokens\":" << total_prompt << ",\"completion_tokens\":" << predicted_n
                  << ",\"total_tokens\":" << (total_prompt + predicted_n) << "},"
-                 << "\"timings\":{\"prompt_n\":" << (total_prompt - cache_n)
+                 << "\"timings\":{\"prompt_n\":" << pp_n
                  << ",\"prompt_ms\":" << prompt_ms
                  << ",\"cache_n\":" << cache_n
                  << ",\"predicted_n\":" << predicted_n
