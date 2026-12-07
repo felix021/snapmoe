@@ -20,9 +20,9 @@ DEV_DIR ?= /data/local/tmp/snapmoe
 HEADERS_COMMON := $(SRC_DIR)/mc5_format.h $(SRC_DIR)/mc5_kernels.h $(SRC_DIR)/mc5_attn_i8mm.h $(SRC_DIR)/mc5_server.h $(SRC_DIR)/claude_prompt_norm.h
 HEADERS_HYBRID := $(HEADERS_COMMON) $(SRC_DIR)/mc5_htp.h $(SRC_DIR)/mc5_kv.h $(SRC_DIR)/mc5_opencl.h
 HEADERS_QWEN4  := $(SRC_DIR)/qwen4_engine_hybrid.h $(SRC_DIR)/qwen4_htp.h $(SRC_DIR)/qwen4_opencl.h $(SRC_DIR)/qwen4_http_server.hpp $(SRC_DIR)/claude_prompt_norm.h $(SRC_DIR)/qwen4_dflash2.hpp
-HEADERS_LAMQ   := $(SRC_DIR)/qwen4_lamq_engine.h $(SRC_DIR)/lamq_htp.h $(SRC_DIR)/lamq_drafter.h $(SRC_DIR)/lamq_ple_direct.h $(SRC_DIR)/lamq_expert_prefetch.h $(SRC_DIR)/lamq_codec.h $(SRC_DIR)/lamq_safetensors.h $(SRC_DIR)/lamq_spec_policy.h $(SRC_DIR)/lamq_http_server.h $(SRC_DIR)/claude_prompt_norm.h $(SRC_DIR)/mc5_kv.h $(SRC_DIR)/qwen4_dflash2.hpp
+HEADERS_LAMQ   := $(SRC_DIR)/qwen4_lamq_engine.h $(SRC_DIR)/lamq_htp.h $(SRC_DIR)/lamq_drafter.h $(SRC_DIR)/lamq_ple_direct.h $(SRC_DIR)/lamq_expert_prefetch.h $(SRC_DIR)/lamq_codec.h $(SRC_DIR)/lamq_exl3.h $(SRC_DIR)/lamq_safetensors.h $(SRC_DIR)/lamq_spec_policy.h $(SRC_DIR)/lamq_http_server.h $(SRC_DIR)/claude_prompt_norm.h $(SRC_DIR)/mc5_kv.h $(SRC_DIR)/qwen4_dflash2.hpp
 
-.PHONY: all converter cpu hybrid push-hybrid qwen4_hybrid push-qwen4 qwen4_lamq push-lamq clean
+.PHONY: all converter cpu hybrid push-hybrid qwen4_hybrid push-qwen4 qwen4_lamq push-lamq exl3-so clean
 
 all: converter cpu
 
@@ -79,6 +79,10 @@ push-lamq: qwen4_lamq
 	$(ADB) shell "mkdir -p $(DEV_DIR)/bin"
 	$(ADB) push $(BUILD_DIR)/qwen4_lamq $(DEV_DIR)/bin/qwen4_lamq.new
 	$(ADB) shell "chmod +x $(DEV_DIR)/bin/qwen4_lamq.new && mv -f $(DEV_DIR)/bin/qwen4_lamq.new $(DEV_DIR)/bin/qwen4_lamq"
+
+exl3-so: $(BUILD_DIR)/libexl3_reconstruct.so
+$(BUILD_DIR)/libexl3_reconstruct.so: $(SRC_DIR)/exl3_reconstruct_so.cpp $(SRC_DIR)/lamq_exl3.h $(SRC_DIR)/lamq_codec.h | $(BUILD_DIR)
+	g++ -std=c++20 -O3 -fopenmp -shared -fPIC -I$(SRC_DIR) $(SRC_DIR)/exl3_reconstruct_so.cpp -o $@ -lm
 
 clean:
 	rm -rf $(BUILD_DIR)

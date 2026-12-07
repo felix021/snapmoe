@@ -79,7 +79,7 @@ int main(int argc, char ** argv) {
     std::string prompt = "Write a clean Python quicksort function with type hints and a short example.";
     int threads = 6, n_gen = 128, max_ctx = 4096, bench_pp = 0, bench_pp_real = 0, port = 18081;
     int cold_cache_mb = 256, io_threads = 4, htp_moe_b = 16, htp_moe_min_cnt = 4;
-    int spec_k = 0, df2_vocab = 32768, lookup_max_t = 32;
+    int spec_k = 0, df2_vocab = 32768, lookup_max_t = 32, idle_unload_sec = 300;
     float draft_conf = 0.50f, hot_head_tau = 0.15f;
     bool use_chat = false, use_think = false, mid_cores = false, enable_prefetch = true, enable_qsa = true;
     bool enable_policy = true, enable_tree = true, enable_dyn_vocab = true;
@@ -122,6 +122,7 @@ int main(int argc, char ** argv) {
         else if (!std::strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
         else if (!std::strcmp(argv[i], "--port") && i + 1 < argc) port = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--alias") && i + 1 < argc) alias = argv[++i];
+        else if (!std::strcmp(argv[i], "--idle-unload-sec") && i + 1 < argc) idle_unload_sec = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--no-sys-ckpt")) enable_sys_ckpt = false;
         else if (!std::strcmp(argv[i], "--build-cache-only")) build_cache_only = true;
     }
@@ -365,6 +366,10 @@ int main(int argc, char ** argv) {
                         eng.htp.p_pp_gu_ms, eng.htp.p_pp_mid_ms, eng.htp.p_pp_dn_ms, eng.htp.p_pp_out_ms);
             std::fflush(stdout);
         };
+        if (eng.hot_exps[0].is_exl3) {
+            std::printf("[build-cache] Native EXL3 cache build complete!\n");
+            return 0;
+        }
         // Verify rtr2_ultra & rtr3_ultra parity vs CPU!
         {
             const int B_t = 16;
@@ -567,7 +572,22 @@ int main(int argc, char ** argv) {
         scfg.enable_dyn_vocab = enable_dyn_vocab;
         scfg.default_think = use_think;
         scfg.enable_sys_ckpt = enable_sys_ckpt && (cold_cache_mb >= 512);
-        lamq::LamqHttpServer server(eng, tok, pool, df2.loaded() ? &df2 : nullptr, scfg);
+        scfg.idle_unload_sec = idle_unload_sec;
+        const bool had_df2 = df2.loaded();
+        scfg.on_standby_unload = [&]() {
+            if (df2.loaded()) df2.unload();
+        };
+        scfg.on_standby_reload = [&]() -> bool {
+            if (had_df2 && !dflash2_path.empty()) {
+                const auto * te = gguf.find("token_embd.weight");
+                const auto * ow = gguf.find("output.weight");
+                if (te && ow && df2.load(dflash2_path, te, ow, pool, df2_vocab)) {
+                    eng.set_df2_taps(df2.tap_layers());
+                }
+            }
+            return true;
+        };
+        lamq::LamqHttpServer server(eng, tok, pool, had_df2 ? &df2 : nullptr, scfg);
         return server.run();
     }
 

@@ -139,3 +139,29 @@ All tests below ran on **OnePlus 15 (SM8850)** after `sync; echo 3 > /proc/sys/v
 
 - Turn 1 invoked the Pi Agent `write` tool cleanly to create `qsort.py` (bug-free 3-way quicksort) and snapshotted the static 1,335-token system+tools GDN+PLE+QSA state (~63 MB).
 - Turn 2 reused **83.6% (`1,335 / 1,596`)** of the prompt directly from the System-Prompt Checkpoint, hitting **`16.6 tok/s`** live SSE (`79.5%` DFlash2 acceptance) at **`5,487 MB` TotalPhys (`Swap=0`)**.
+
+---
+
+## 7. Qwen4-35B-A3B Native Lossless EXL3-16GB (`qwen4_lamq`, 2.67 bpw, `KL = 0.0388`, `Top-1 = 94.26%`)
+
+All measurements below ran on **OnePlus 15 (SM8850)** with `--router-mode stock`, `--cold-cache-mb 1024`, **Full 248,320-vocab `Q8_0` LM Head on Hexagon v81 HMX (`Total DSP = 2,709 MB / 3,180 MB`)**, zero secondary quantization on all `40×256` EXL3 (`mcg`) routed experts, and `--idle-unload-sec 300`:
+
+| Workload | Measured Speed | Acceptance / Hit Rate | Physical Memory (`VmRSS + DSP`) | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **1K Real Prefill (`1,024 tok`)** | **40.44 tok/s** (warm) / **34.90 tok/s** (cold) | `hot_lm = 100%` (`htp_lm = 8 ms`) | `4,946–4,982 MB` | Zero-Weight-Hadamard `W_hat → HTP0 Q4_0` Ping-Pong MoE (`stall = 243–461 ms` for `7.8 GB` `O_DIRECT` reads) |
+| **Python `quicksort` Decode (`--chat`)** | **7.70 tok/s** (`512 MB` cold) | `70.4%` (`3.59 tok/step`) | **`4,187 MB`** (`Swap=0`) | Zero-Weight-Hadamard NEON `mcg` (`vpaddq_f16`), `2.29 ms/expert` 1-core `B=1` |
+| **Chinese Train Math (`--chat`, 154 tok)** | **6.90 tok/s** (`1024 MB` cold) | `57.2%` (`3.58 tok/step`), **`hot_lm=237/237 (100%)`** | `4,820 MB` | 100% clean Chinese + `÷`/`×` + exact math (`90 分钟`, `180 公里`) via Full 248K `Q8_0` LM Head |
+| **Idle Auto-Standby (`--idle-unload-sec 300`)** | **0.0% CPU / 0 mW NPU** | Freed in **`274 ms`** | **`13 MB` VmRSS + `0 MB` DSP** | **99.7% memory released**; transparent auto-wake in **`3.27–5.04 s`** on next HTTP request |
+
+### Live 3-Turn Pi Agent Coding + Execution Telemetry (`qwen4_lamq --serve -c 65536`, `127.0.0.1:18081`)
+
+```text
+[lamq-http] Idle standby after 300s (freed in 274ms) | VmRSS=13MB DSP=0MB
+[lamq-http] Waking engine from idle standby...
+[lamq-http] Awake in 5.04s | VmRSS=1067MB DSP=2709MB TotalPhys=3776MB
+[http] POST /v1/chat/completions | in=1417 (reuse=0,    pp=1417 @ 26.6 t/s) | out=604 @ 7.9 t/s | spec=482/630 (76.5%) | tools=1 (write) | finish=tool_calls | VmRSS=1956MB TotalPhys=4665MB
+[http] POST /v1/chat/completions | in=2131 (reuse=1335, pp=796  @ 30.3 t/s) | out=30  @ 6.1 t/s | spec=22/36   (61.1%) | tools=1 (bash)  | finish=tool_calls | VmRSS=2397MB TotalPhys=5106MB
+[http] POST /v1/chat/completions | in=2182 (reuse=1335, pp=847  @ 32.9 t/s) | out=107 @ 4.9 t/s | spec=67/146  (45.9%) | tools=0         | finish=stop       | VmRSS=2341MB TotalPhys=5050MB
+```
+
+- Transparently woke from **`13 MB` / `0 MB DSP`** standby, wrote a bug-free Lomuto quicksort with 7 edge-case assertion groups via `write` (`76.5%` DFlash2 acceptance), executed `python3 /tmp/test_exl3_qs.py` via `bash` (`All quick sort tests passed!`), and delivered a concise Chinese summary.

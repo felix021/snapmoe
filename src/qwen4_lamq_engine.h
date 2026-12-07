@@ -15,6 +15,7 @@
 // ============================================================================
 #include "kernels.hpp"
 #include "lamq_codec.h"
+#include "lamq_exl3.h"
 #include "lamq_drafter.h"
 #include "lamq_expert_prefetch.h"
 #include "lamq_htp.h"
@@ -29,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <malloc.h>
 #include <string>
 #include <vector>
 
@@ -186,7 +188,8 @@ struct PackedLMHeadTail {
         D = meta.at("shape").arr[1].as_int(2048);
 
         const auto & barr = meta.at("buckets").arr;
-        hot_n_buckets = std::min(10, static_cast<int>(barr.size()));
+        const bool full_hot = meta.has("full_hot_lm") && meta.at("full_hot_lm").as_bool();
+        hot_n_buckets = full_hot ? static_cast<int>(barr.size()) : std::min(10, static_cast<int>(barr.size()));
         int hot_rows = 0;
         for (int i = 0; i < hot_n_buckets; ++i) hot_rows += barr[i].at("rows").as_int();
         out_hot_rows = hot_rows;
@@ -219,14 +222,21 @@ struct PackedLMHeadTail {
             cb.rows = barr[i].at("rows").as_int();
             std::string pfx = "b" + std::to_string(kb) + ".";
             read_ids(st.get(pfx + "rows"), cb.vocab_ids);
-            const auto & tc = st.get(pfx + "codes");
-            cb.codes_off = static_cast<off_t>(tc.ptr - st_base);
-            cb.codes_nbytes = tc.nbytes;
-            cb.code_rs = tc.nbytes / static_cast<size_t>(cb.rows);
-            const auto & ts = st.get(pfx + "scales");
-            cb.scales.resize(cb.rows);
-            std::memcpy(cb.scales.data(), ts.ptr, static_cast<size_t>(cb.rows) * 2);
-            tensor_to_f32(st.get(pfx + "s_in"), cb.s_in);
+            if (cb.fmt == FMT_Q8_0) {
+                const auto & tc = st.get(pfx + "q8");
+                cb.codes_off = static_cast<off_t>(tc.ptr - st_base);
+                cb.codes_nbytes = tc.nbytes;
+                cb.code_rs = tc.nbytes / static_cast<size_t>(cb.rows);
+            } else {
+                const auto & tc = st.get(pfx + "codes");
+                cb.codes_off = static_cast<off_t>(tc.ptr - st_base);
+                cb.codes_nbytes = tc.nbytes;
+                cb.code_rs = tc.nbytes / static_cast<size_t>(cb.rows);
+                const auto & ts = st.get(pfx + "scales");
+                cb.scales.resize(cb.rows);
+                std::memcpy(cb.scales.data(), ts.ptr, static_cast<size_t>(cb.rows) * 2);
+                tensor_to_f32(st.get(pfx + "s_in"), cb.s_in);
+            }
             cold_buckets.push_back(std::move(cb));
         }
         st.close();
@@ -258,6 +268,9 @@ struct PackedLMHeadTail {
                             quantize_row_f32_to_q8_0(buf.data(), dst_q8 + static_cast<size_t>(row_off + r) * q8_rs, D);
                         }
                     });
+                } else if (fmt == FMT_Q8_0) {
+                    const auto & tq = st2.get(pfx + "q8");
+                    std::memcpy(dst_q8 + static_cast<size_t>(row_off) * q8_rs, tq.ptr, static_cast<size_t>(rows) * q8_rs);
                 } else {
                     const auto & tc = st2.get(pfx + "codes");
                     const size_t crs = tc.nbytes / static_cast<size_t>(rows);
@@ -291,9 +304,6 @@ struct PackedLMHeadTail {
     void eval_cold_argmax(qc::ThreadPool & pool, const float * h, float & best_val, int32_t & best_id) const {
         if (head_fd_ < 0) return;
         for (const auto & cb : cold_buckets) {
-            float xr[2048], xr_rev[2048];
-            rht_in_f32(h, cb.s_in.data(), xr, D);
-            for (int i = 0; i < D; ++i) xr_rev[i] = xr[D - 1 - i];
             std::vector<uint8_t> codes_buf(cb.codes_nbytes);
             size_t done = 0;
             while (done < cb.codes_nbytes) {
@@ -303,6 +313,44 @@ struct PackedLMHeadTail {
             }
             ::posix_fadvise(head_fd_, cb.codes_off & ~static_cast<off_t>(4095), static_cast<off_t>(cb.codes_nbytes + 8192), POSIX_FADV_DONTNEED);
             std::vector<float> scores(cb.rows);
+            if (cb.fmt == FMT_Q8_0) {
+                // Lossless Q8_0 Cold LM Head Tail (exact Q8_0 x Q8_0 NEON SDOT!)
+                const int nb = D / 32;
+                std::vector<uint8_t> hq(static_cast<size_t>(nb) * 34);
+                quantize_row_f32_to_q8_0(h, hq.data(), D);
+                const size_t q8_rs = static_cast<size_t>(nb) * 34;
+                pool.parallel_steal(cb.rows, 512, [&](int r0, int r1) {
+                    for (int r = r0; r < r1; ++r) {
+                        const uint8_t * wp = codes_buf.data() + static_cast<size_t>(r) * q8_rs;
+                        float acc = 0.0f;
+                        for (int b = 0; b < nb; ++b) {
+                            const uint8_t * wb = wp + b * 34;
+                            const uint8_t * xb = hq.data() + b * 34;
+                            const float dw = fp16_to_f32(*reinterpret_cast<const uint16_t *>(wb));
+                            const float dx = fp16_to_f32(*reinterpret_cast<const uint16_t *>(xb));
+                            const int8_t * wq = reinterpret_cast<const int8_t *>(wb + 2);
+                            const int8_t * xq = reinterpret_cast<const int8_t *>(xb + 2);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+                            int32x4_t s0 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(wq),      vld1q_s8(xq));
+                            int32x4_t s1 = vdotq_s32(s0,             vld1q_s8(wq + 16), vld1q_s8(xq + 16));
+                            acc += (dw * dx) * static_cast<float>(vaddvq_s32(s1));
+#else
+                            int32_t s = 0;
+                            for (int i = 0; i < 32; ++i) s += static_cast<int32_t>(wq[i]) * static_cast<int32_t>(xq[i]);
+                            acc += (dw * dx) * static_cast<float>(s);
+#endif
+                        }
+                        scores[r] = acc;
+                    }
+                });
+                for (int r = 0; r < cb.rows; ++r) {
+                    if (scores[r] > best_val) { best_val = scores[r]; best_id = cb.vocab_ids[r]; }
+                }
+                continue;
+            }
+            float xr[2048], xr_rev[2048];
+            rht_in_f32(h, cb.s_in.data(), xr, D);
+            for (int i = 0; i < D; ++i) xr_rev[i] = xr[D - 1 - i];
             float * yptr[1] = { scores.data() };
             if (cb.fmt == FMT_RTR2 && luts->rtr2_pair.ready) {
                 QuantActGlobal qa; qa.quantize(xr_rev, D);
@@ -339,11 +387,16 @@ struct PackedLMHeadTail {
 // ============================================================================
 struct LayerHotExperts {
     int E = 256;
-    std::vector<float> gu_s_in;        // [2048] shared across all 256 experts!
+    bool is_exl3 = false;
+    std::vector<float> gu_s_in;        // [2048] shared across all 256 experts (LAMQ only)
     std::vector<uint8_t> gu_fmt;       // [256] FmtId
     std::vector<uint8_t> dn_fmt;       // [256] FmtId
-    std::vector<int32_t> gu_hot_slot;  // [256] >= 0 if hot in RAM, -1 if cold!
+    std::vector<int32_t> gu_hot_slot;  // [256] >= 0 if hot in RAM, -1 if cold, -2 if NPU Super-Hot!
     std::vector<int32_t> dn_hot_slot;  // [256]
+
+    // Native Lossless EXL3 Hot Expert Contiguous Arena (when is_exl3 == true)
+    std::vector<uint8_t> exl3_hot_blob;
+    std::vector<size_t>  exl3_hot_off; // [n_cpu_hot] byte offset inside exl3_hot_blob
 
     struct Slab {
         int count = 0;
@@ -360,6 +413,7 @@ struct LayerHotExperts {
     Slab dn_slab[4];
 
     bool is_hot(int eid) const { return gu_hot_slot[eid] >= 0; }
+    const uint8_t * exl3_blob(int eid) const { return exl3_hot_blob.data() + exl3_hot_off[gu_hot_slot[eid]]; }
 };
 
 // ============================================================================
@@ -415,6 +469,9 @@ public:
 
     Config cfg;
     RunOptions opt;
+    std::string model_dir_;
+    bool loaded_ = false;
+    std::vector<int> df2_req_layers_;
     LamqLuts luts;
     PackedEmbed embed;
     PackedLMHeadTail lm_tail;
@@ -548,6 +605,7 @@ public:
 
     void set_df2_taps(const std::vector<int> & req_layers) {
         // Exact Tarkh DFlash2 `block-input` convention: tap `cur_b` (after attn_hc_mix) at layer `r + 1`!
+        df2_req_layers_ = req_layers;
         df2_tap_slot_.assign(cfg.n_layers, -1);
         df2_n_taps_ = 0;
         for (int r : req_layers) {
@@ -556,7 +614,69 @@ public:
         }
     }
 
+    bool is_loaded() const { return loaded_; }
+
+    // Zero-power idle standby (MiniCPM5-style): frees HTP0 CDSP DMA (2.7 GB), cold slab (1 GB),
+    // CPU hot experts (845 MB), KV/QSA/GDN states & scratch -> drops TotalPhys to ~30-50 MB & 0 MB DSP!
+    void unload_to_standby() {
+        if (!loaded_) return;
+        htp.shutdown();
+        cold_store.shutdown();
+        ple.close();
+        std::vector<uint32_t>().swap(ple.block_prefix);
+        std::vector<LayerHotExperts>().swap(hot_exps);
+        std::vector<LayerSmall>().swap(lsmall);
+        for (auto & bk : embed.buckets) std::vector<uint8_t>().swap(bk.data);
+        kv_cache_.release_from(0);
+        if (qsa_pooled_mem_ && qsa_pooled_mem_ != MAP_FAILED) {
+            madvise(qsa_pooled_mem_, static_cast<size_t>(qsa_n_fa_) * qsa_layer_bytes_, MADV_DONTNEED);
+        }
+        std::vector<std::vector<float>>().swap(gdn_conv_);
+        std::vector<std::vector<float>>().swap(gdn_state_);
+        std::vector<float>().swap(ple_conv_);
+        std::vector<float>().swap(qsa_tail_raw_);
+        std::vector<float>().swap(spec_qsa_tail_raw_);
+        std::vector<std::vector<float>>().swap(spec_qsa_k_raw_);
+        std::vector<std::vector<float>>().swap(spec_gdn_qkv_);
+        std::vector<std::vector<float>>().swap(spec_gdn_conv_y_);
+        std::vector<std::vector<float>>().swap(spec_gdn_a_);
+        std::vector<std::vector<float>>().swap(spec_gdn_b_);
+        std::vector<std::vector<float>>().swap(spec_ple_conv_);
+        std::vector<float>().swap(sc_h_norm_); std::vector<float>().swap(sc_up_out_);
+        std::vector<float>().swap(sc_qkv_); std::vector<float>().swap(sc_z_raw_);
+        std::vector<float>().swap(sc_a_p_); std::vector<float>().swap(sc_b_p_);
+        std::vector<float>().swap(sc_conv_y_); std::vector<float>().swap(sc_core_);
+        std::vector<float>().swap(sc_q_raw_); std::vector<float>().swap(sc_k_raw_);
+        std::vector<float>().swap(sc_v_raw_); std::vector<float>().swap(sc_q_all_);
+        std::vector<float>().swap(sc_gate_all_); std::vector<float>().swap(sc_att_out_);
+        std::vector<float>().swap(sc_q_idx_); std::vector<float>().swap(sc_k_idx_);
+        std::vector<qc::BlockQ8_0>().swap(sc_idx_xq8_);
+        std::vector<float>().swap(sc_rlog_); std::vector<float>().swap(sc_xr_all_);
+        std::vector<float>().swap(sc_xr_rev_); std::vector<QuantActGlobal>().swap(sc_qa_rev_);
+        std::vector<float>().swap(sc_npu_x_); std::vector<float>().swap(sc_npu_out_);
+        std::vector<float>().swap(sc_e_outs_);
+        std::vector<float>().swap(batch_taps_);
+        std::vector<std::vector<float>>().swap(batch_hidden_);
+        pos_ = 0;
+        spec_active_ = false;
+        loaded_ = false;
+#if defined(__ANDROID__) && defined(M_PURGE)
+        mallopt(M_PURGE, 0);
+#elif defined(__GLIBC__)
+        malloc_trim(0);
+#endif
+    }
+
+    bool ensure_loaded() {
+        if (loaded_) return true;
+        if (model_dir_.empty()) return false;
+        if (!init(model_dir_, opt)) return false;
+        if (!df2_req_layers_.empty()) set_df2_taps(df2_req_layers_);
+        return true;
+    }
+
     bool init(const std::string & model_dir, const RunOptions & ropt) {
+        model_dir_ = model_dir;
         opt = ropt;
         // 1. Parse config.json
         JVal cj = JsonParser::parse_file(model_dir + "/config.json");
@@ -700,6 +820,52 @@ public:
             if (!lst.open(model_dir + fn)) return false;
             auto & he = hot_exps[l];
             he.E = cfg.n_experts;
+            he.is_exl3 = layer_metas[l].at("experts").has("is_exl3") &&
+                         layer_metas[l].at("experts").at("is_exl3").as_bool();
+            he.gu_hot_slot.assign(cfg.n_experts, -1);
+            he.dn_hot_slot.assign(cfg.n_experts, -1);
+
+            if (he.is_exl3) {
+                he.gu_fmt.assign(cfg.n_experts, FMT_EXL3);
+                he.dn_fmt.assign(cfg.n_experts, FMT_EXL3);
+                const auto & hs_t = lst.get("exp.exl3.hot_slot");
+                const auto & ho_t = lst.get("exp.exl3.hot_offsets");
+                const auto & hb_t = lst.get("exp.exl3.hot_blob");
+                const int32_t * orig_hs = reinterpret_cast<const int32_t *>(hs_t.ptr);
+                const int64_t * orig_ho = reinterpret_cast<const int64_t *>(ho_t.ptr);
+                std::vector<int> keep_e;
+                size_t need_bytes = 0;
+                for (int e = 0; e < cfg.n_experts; ++e) {
+                    if (htp.is_npu_hot(l, e)) {
+                        he.gu_hot_slot[e] = -2;
+                        he.dn_hot_slot[e] = -2;
+                        n_npu_hot_tot++;
+                    } else if (orig_hs[e] >= 0) {
+                        int os = orig_hs[e];
+                        size_t sz = static_cast<size_t>(orig_ho[os + 1] - orig_ho[os]);
+                        need_bytes += (sz + 63) & ~size_t(63);
+                        keep_e.push_back(e);
+                        n_cpu_hot_tot++;
+                    }
+                }
+                he.exl3_hot_blob.resize(need_bytes);
+                he.exl3_hot_off.resize(keep_e.size());
+                size_t wpos = 0;
+                for (size_t k = 0; k < keep_e.size(); ++k) {
+                    int e = keep_e[k];
+                    int os = orig_hs[e];
+                    size_t sz = static_cast<size_t>(orig_ho[os + 1] - orig_ho[os]);
+                    he.gu_hot_slot[e] = static_cast<int32_t>(k);
+                    he.dn_hot_slot[e] = static_cast<int32_t>(k);
+                    he.exl3_hot_off[k] = wpos;
+                    std::memcpy(he.exl3_hot_blob.data() + wpos, hb_t.ptr + static_cast<size_t>(orig_ho[os]), sz);
+                    wpos += (sz + 63) & ~size_t(63);
+                }
+                hot_bytes_tot += need_bytes;
+                lst.close();
+                continue;
+            }
+
             tensor_to_f32(lst.get("exp.gu.s_in"), he.gu_s_in);
             const auto & gf = lst.get("exp.gu.fmt");
             he.gu_fmt.assign(gf.ptr, gf.ptr + gf.nbytes);
@@ -708,8 +874,6 @@ public:
             std::vector<int32_t> orig_gs(cfg.n_experts), orig_ds(cfg.n_experts);
             std::memcpy(orig_gs.data(), lst.get("exp.gu.hot_slot").ptr, static_cast<size_t>(cfg.n_experts) * 4);
             std::memcpy(orig_ds.data(), lst.get("exp.dn.hot_slot").ptr, static_cast<size_t>(cfg.n_experts) * 4);
-            he.gu_hot_slot.assign(cfg.n_experts, -1);
-            he.dn_hot_slot.assign(cfg.n_experts, -1);
 
             std::vector<int> keep_gu[4], keep_dn[4];
             for (int e = 0; e < cfg.n_experts; ++e) {
@@ -854,6 +1018,7 @@ public:
             rope_inv_f_[i] = 1.0f / std::pow(cfg.rope_theta, static_cast<float>(2 * i) / static_cast<float>(cfg.rot_dim));
         last_hidden_.resize(cfg.H, 0.0f);
         reset_state();
+        loaded_ = true;
         return true;
     }
 
@@ -3425,12 +3590,14 @@ public:
                 for (int i = 0; i < H; ++i) s += xt[i] * ls.shared_gate_w[i];
 #endif
                 sh_gsigs[t] = 1.0f / (1.0f + std::exp(-s));
-                float * xr = xr_all_p + static_cast<size_t>(t) * H;
-                rht_in_f32(xt, he.gu_s_in.data(), xr, H);
-                if (is_decode_mode) {
-                    float * xrv = xr_rev_p + static_cast<size_t>(t) * H;
-                    for (int i = 0; i < H; ++i) xrv[i] = xr[H - 1 - i];
-                    qa_rev_p[t].quantize(xrv, H);
+                if (!he.is_exl3) {
+                    float * xr = xr_all_p + static_cast<size_t>(t) * H;
+                    rht_in_f32(xt, he.gu_s_in.data(), xr, H);
+                    if (is_decode_mode) {
+                        float * xrv = xr_rev_p + static_cast<size_t>(t) * H;
+                        for (int i = 0; i < H; ++i) xrv[i] = xr[H - 1 - i];
+                        qa_rev_p[t].quantize(xrv, H);
+                    }
                 }
             }
         };
@@ -3580,7 +3747,7 @@ public:
             for (int e : cold_ready_list) { if (static_cast<int>(exp_toks[e].size()) >= opt.htp_moe_min_cnt) htp_exps.push_back(e); else cpu_exps.push_back(e); }
             for (int e : cold_miss_list)  { if (static_cast<int>(exp_toks[e].size()) >= opt.htp_moe_min_cnt) htp_exps.push_back(e); else cpu_exps.push_back(e); }
 
-            const bool need_cpu_q = !cpu_exps.empty();
+            const bool need_cpu_q = !cpu_exps.empty() && !he.is_exl3;
             if (need_cpu_q) {
                 if (sc_xr_rev_.size() < static_cast<size_t>(B) * H) sc_xr_rev_.resize(static_cast<size_t>(B) * H);
                 if (sc_qa_rev_.size() < static_cast<size_t>(B))     sc_qa_rev_.resize(B);
@@ -3611,10 +3778,15 @@ public:
                 int cnts[LamqHtpEngine::PP_CHUNK]{};
                 std::vector<float> xr_packed;
                 std::vector<float> gu_souts, dn_sins, dn_souts;
+                std::vector<uint16_t> exl3_g_svh, exl3_u_svh, exl3_d_suh, exl3_d_svh;
                 const float * xr_ptrs[LamqHtpEngine::PP_CHUNK]{};
                 const float * gso_ptrs[LamqHtpEngine::PP_CHUNK]{};
                 const float * dsi_ptrs[LamqHtpEngine::PP_CHUNK]{};
                 const float * dso_ptrs[LamqHtpEngine::PP_CHUNK]{};
+                const uint16_t * exl3_g_svh_p[LamqHtpEngine::PP_CHUNK]{};
+                const uint16_t * exl3_u_svh_p[LamqHtpEngine::PP_CHUNK]{};
+                const uint16_t * exl3_d_suh_p[LamqHtpEngine::PP_CHUNK]{};
+                const uint16_t * exl3_d_svh_p[LamqHtpEngine::PP_CHUNK]{};
                 const int * ti_ptrs[LamqHtpEngine::PP_CHUNK]{};
                 const float * tw_ptrs[LamqHtpEngine::PP_CHUNK]{};
             };
@@ -3624,9 +3796,16 @@ public:
                 int tot_t = 0;
                 for (int c = 0; c < nc; ++c) { cp.cnts[c] = static_cast<int>(exp_toks[htp_exps[c_start + c]].size()); tot_t += cp.cnts[c]; }
                 cp.xr_packed.resize(static_cast<size_t>(tot_t) * H);
-                cp.gu_souts.resize(static_cast<size_t>(nc) * 2 * MI);
-                cp.dn_sins.resize(static_cast<size_t>(nc) * MI);
-                cp.dn_souts.resize(static_cast<size_t>(nc) * H);
+                if (he.is_exl3) {
+                    cp.exl3_g_svh.resize(static_cast<size_t>(nc) * MI);
+                    cp.exl3_u_svh.resize(static_cast<size_t>(nc) * MI);
+                    cp.exl3_d_suh.resize(static_cast<size_t>(nc) * MI);
+                    cp.exl3_d_svh.resize(static_cast<size_t>(nc) * H);
+                } else {
+                    cp.gu_souts.resize(static_cast<size_t>(nc) * 2 * MI);
+                    cp.dn_sins.resize(static_cast<size_t>(nc) * MI);
+                    cp.dn_souts.resize(static_cast<size_t>(nc) * H);
+                }
                 int toff = 0;
                 int c_toff[LamqHtpEngine::PP_CHUNK]{};
                 for (int c = 0; c < nc; ++c) {
@@ -3634,17 +3813,49 @@ public:
                     c_toff[c] = toff;
                     cp.xr_ptrs[c] = cp.xr_packed.data() + static_cast<size_t>(toff) * H;
                     toff += cp.cnts[c];
-                    cp.gso_ptrs[c] = cp.gu_souts.data() + static_cast<size_t>(c) * 2 * MI;
-                    cp.dsi_ptrs[c] = cp.dn_sins.data()  + static_cast<size_t>(c) * MI;
-                    cp.dso_ptrs[c] = cp.dn_souts.data() + static_cast<size_t>(c) * H;
+                    if (he.is_exl3) {
+                        cp.exl3_g_svh_p[c] = cp.exl3_g_svh.data() + static_cast<size_t>(c) * MI;
+                        cp.exl3_u_svh_p[c] = cp.exl3_u_svh.data() + static_cast<size_t>(c) * MI;
+                        cp.exl3_d_suh_p[c] = cp.exl3_d_suh.data() + static_cast<size_t>(c) * MI;
+                        cp.exl3_d_svh_p[c] = cp.exl3_d_svh.data() + static_cast<size_t>(c) * H;
+                    } else {
+                        cp.gso_ptrs[c] = cp.gu_souts.data() + static_cast<size_t>(c) * 2 * MI;
+                        cp.dsi_ptrs[c] = cp.dn_sins.data()  + static_cast<size_t>(c) * MI;
+                        cp.dso_ptrs[c] = cp.dn_souts.data() + static_cast<size_t>(c) * H;
+                    }
                     cp.ti_ptrs[c]  = exp_toks[e].data();
                     cp.tw_ptrs[c]  = exp_ws[e].data();
                 }
 
-                // Parallel gather xr_packed + transcode rtr -> HTP0 Q4_0 32x32 tiles!
+                // Parallel gather xr_packed + transcode -> HTP0 Q4_0 32x32 tiles!
                 pool_.parallel_steal(nc, 1, [&](int i0, int i1) {
                     for (int c = i0; c < i1; ++c) {
                         int e = htp_exps[c_start + c];
+                        if (he.is_exl3) {
+                            auto do_exl3_blob = [&](const uint8_t * blob) {
+                                const auto * hdr = reinterpret_cast<const Exl3ExpertHeader *>(blob);
+                                const uint16_t * g_suh = reinterpret_cast<const uint16_t *>(blob + hdr->off_g_suh);
+                                std::memcpy(cp.exl3_g_svh.data() + static_cast<size_t>(c) * MI, blob + hdr->off_g_svh, static_cast<size_t>(MI) * 2);
+                                std::memcpy(cp.exl3_u_svh.data() + static_cast<size_t>(c) * MI, blob + hdr->off_u_svh, static_cast<size_t>(MI) * 2);
+                                std::memcpy(cp.exl3_d_suh.data() + static_cast<size_t>(c) * MI, blob + hdr->off_d_suh, static_cast<size_t>(MI) * 2);
+                                std::memcpy(cp.exl3_d_svh.data() + static_cast<size_t>(c) * H,  blob + hdr->off_d_svh, static_cast<size_t>(H) * 2);
+                                for (int t = 0; t < cp.cnts[c]; ++t) {
+                                    exl3_pre_had128_f32(x_in + static_cast<size_t>(exp_toks[e][t]) * H, g_suh,
+                                                        cp.xr_packed.data() + static_cast<size_t>(c_toff[c] + t) * H, H);
+                                }
+                                exl3_expert_what_to_htp_q4_tiled(blob,
+                                                                 static_cast<uint8_t *>(htp.pp_gu[slot][c]->data),
+                                                                 static_cast<uint8_t *>(htp.pp_dn[slot][c]->data), H, MI);
+                            };
+                            if (he.is_hot(e)) {
+                                do_exl3_blob(he.exl3_blob(e));
+                            } else {
+                                auto v = cold_store.acquire_expert(l, e);
+                                do_exl3_blob(v.raw_blob);
+                                cold_store.release_expert(v.slot_idx);
+                            }
+                            continue;
+                        }
                         for (int t = 0; t < cp.cnts[c]; ++t) {
                             std::memcpy(cp.xr_packed.data() + static_cast<size_t>(c_toff[c] + t) * H,
                                         xr_all_p + static_cast<size_t>(exp_toks[e][t]) * H, static_cast<size_t>(H) * 4);
@@ -3706,6 +3917,10 @@ public:
                 finish_and_scatter_npu();
                 auto get_view = [&](int slot) -> LamqHtpEngine::PpChunkView {
                     const auto & cp = cp_buf[slot];
+                    if (he.is_exl3) {
+                        return { cp.nc, cp.cnts, cp.xr_ptrs, nullptr, nullptr, nullptr, cp.ti_ptrs, cp.tw_ptrs,
+                                 cp.exl3_g_svh_p, cp.exl3_u_svh_p, cp.exl3_d_suh_p, cp.exl3_d_svh_p };
+                    }
                     return { cp.nc, cp.cnts, cp.xr_ptrs, cp.gso_ptrs, cp.dsi_ptrs, cp.dso_ptrs, cp.ti_ptrs, cp.tw_ptrs };
                 };
                 auto prep_next = [&](int ch_idx, int dst_slot) {
@@ -3719,7 +3934,7 @@ public:
             }
             // Run sparse tail experts on CPU NEON
             if (!cpu_exps.empty()) {
-                run_cpu_expert_list(l, cpu_exps, exp_toks, exp_ws, xr_rev_p, qa_rev_p, y_out);
+                run_cpu_expert_list(l, cpu_exps, exp_toks, exp_ws, he.is_exl3 ? x_in : xr_rev_p, qa_rev_p, y_out);
             }
             prof_moe_ms += now_ms() - t0;
             return;
@@ -3760,6 +3975,16 @@ public:
                 const int e = all_exps[idx];
                 const int cnt = static_cast<int>(exp_toks[e].size());
                 float * dst = e_outs_p + static_cast<size_t>(off_e[idx]) * H;
+                if (he.is_exl3) {
+                    if (he.is_hot(e)) {
+                        run_one_exl3_expert_cpu(he.exl3_blob(e), x_in, exp_toks[e].data(), cnt, dst, H, MI);
+                    } else {
+                        auto v = cold_store.acquire_expert(l, e);
+                        run_one_exl3_expert_cpu(v.raw_blob, x_in, exp_toks[e].data(), cnt, dst, H, MI);
+                        cold_store.release_expert(v.slot_idx);
+                    }
+                    return;
+                }
                 if (he.is_hot(e)) {
                     FmtId gf = static_cast<FmtId>(he.gu_fmt[e]);
                     FmtId df = static_cast<FmtId>(he.dn_fmt[e]);
@@ -3869,6 +4094,16 @@ public:
                 const int e = elist[i];
                 const int cnt = static_cast<int>(exp_toks[e].size());
                 float * dst = e_outs_p + static_cast<size_t>(off_e[i]) * H;
+                if (he.is_exl3) {
+                    if (he.is_hot(e)) {
+                        run_one_exl3_expert_cpu(he.exl3_blob(e), xr_rev_all, exp_toks[e].data(), cnt, dst, H, cfg.MI);
+                    } else {
+                        auto v = cold_store.acquire_expert(l, e);
+                        run_one_exl3_expert_cpu(v.raw_blob, xr_rev_all, exp_toks[e].data(), cnt, dst, H, cfg.MI);
+                        cold_store.release_expert(v.slot_idx);
+                    }
+                    continue;
+                }
                 if (he.is_hot(e)) {
                     FmtId gf = static_cast<FmtId>(he.gu_fmt[e]);
                     FmtId df = static_cast<FmtId>(he.dn_fmt[e]);

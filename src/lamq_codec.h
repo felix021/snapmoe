@@ -60,7 +60,8 @@ static inline float32x4_t fast_silu_f32x4(float32x4_t x) {
 enum FmtId : uint8_t {
     FMT_RTR1 = 0, FMT_RTR2 = 1, FMT_RTR3 = 2, FMT_RTR4 = 3,
     FMT_LM4  = 4, FMT_LM5  = 5, FMT_LM6  = 6, FMT_LM8  = 7,
-    FMT_NVFP4R = 8, FMT_FP16 = 9, FMT_MEAN = 10, FMT_ZERO = 11
+    FMT_NVFP4R = 8, FMT_FP16 = 9, FMT_MEAN = 10, FMT_ZERO = 11,
+    FMT_EXL3 = 12, FMT_Q8_0 = 13
 };
 
 inline FmtId parse_fmt(const std::string & s) {
@@ -76,6 +77,8 @@ inline FmtId parse_fmt(const std::string & s) {
     if (s == "fp16") return FMT_FP16;
     if (s == "mean") return FMT_MEAN;
     if (s == "zero") return FMT_ZERO;
+    if (s == "exl3") return FMT_EXL3;
+    if (s == "q8_0") return FMT_Q8_0;
     throw std::runtime_error("Unknown LAMQ format: " + s);
 }
 

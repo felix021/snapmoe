@@ -62,7 +62,7 @@ Both Qwen4 binaries additionally reuse utility headers (`gguf.hpp`, `bpe.hpp`, `
 ```bash
 git clone --depth 1 https://github.com/RubenTorney/tarkh.git third_party/tarkh
 
-make qwen4_lamq qwen4_hybrid \
+make qwen4_lamq qwen4_hybrid exl3-so \
     NDK_LLVM=/opt/android-sdk/ndk/28.0.13004108/toolchains/llvm/prebuilt/linux-x86_64 \
     GGML_INC=/path/to/ggml/include \
     GGML_LIB=/path/to/ggml-hexagon/lib \
@@ -71,6 +71,23 @@ make qwen4_lamq qwen4_hybrid \
 # Push atomically to Android
 make push-lamq  ADB="adb -s <device-serial>" DEV_DIR=/data/local/tmp/snapmoe
 make push-qwen4 ADB="adb -s <device-serial>" DEV_DIR=/data/local/tmp/snapmoe
+```
+
+### Launching Qwen4-35B-A3B (`qwen4_lamq`) HTTP Server with Idle Auto-Standby
+
+```bash
+# Supports BOTH LookAtMyQuant 3.5-10.6GB AND Native Lossless EXL3-16GB (`--router-mode stock`)!
+# --idle-unload-sec 300 automatically frees weights + Hexagon CDSP DMA after 5 min idle (~144 MB RSS, 0 MB DSP)
+# and transparently reloads in ~3.3s on the next chat request!
+LD_LIBRARY_PATH=./lib ./bin/qwen4_lamq \
+    --dir ./models/qwen4-exl3-16gb-packed \
+    --tok-gguf ./models/qwen4/Qwen4-35B-A3B-Tarkh-Mobile-96E-Turbo-Q4Core-Q2-PV.gguf \
+    --dflash2 ./models/qwen4/qwen4-dflash2-q4.pack \
+    --htp-lib ./lib --cache ./exl3_dense_q4.bin \
+    --router-mode stock --kv-type q8q4 --cold-cache-mb 1024 \
+    --mid-cores --threads 6 -c 65536 \
+    --serve --host 127.0.0.1 --port 18081 --alias qwen4-35b-a3b \
+    --idle-unload-sec 300
 ```
 
 ### Foreground Launch

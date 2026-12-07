@@ -1,10 +1,11 @@
 # Obtaining & Converting Models for SnapMoE (获取与转换可用模型)
 
-SnapMoE does **not** bundle model weights in this repository. It currently supports **three model tracks** across two MoE families:
+SnapMoE does **not** bundle model weights in this repository. It currently supports **four model tracks** across two MoE families:
 
 1. **MiniCPM5-15B-A2.5B** (`mc5_hybrid` / `mc5_engine`) — converted from standard GGUF into SnapMoE's **MC5 v2 (`.mc5`)** format via `gguf_to_mc5`.
-2. **Qwen4-35B-A3B LookAtMyQuant 3.5–10.6 GB** (`qwen4_lamq`) — ultra-low-RAM (`≤ 4 GB` or `6 GB` tier) Trellis + `O_DIRECT` 6.88 GB PLE format loaded directly from HuggingFace files.
-3. **Qwen4-35B-A3B Tarkh-Mobile 96E-Turbo GGUF** (`qwen4_hybrid`) — pruned 96-expert mobile GGUF loaded directly with OpenAI/Anthropic HTTP server support.
+2. **Qwen4-35B-A3B EXL3-16GB (2.67 bpw, Recommended Quality)** (`qwen4_lamq`) — native lossless ExLlamaV3 (`mcg` codebook, `KL = 0.0388`, `Top-1 = 94.26%`) packed byte-for-byte via `scripts/pack_exl3_to_lamq.py`, reusing the zero-RAM `O_DIRECT` 6.3 GB Layer-1 PLE table + Full 248K `Q8_0` LM Head on Hexagon v81 HMX.
+3. **Qwen4-35B-A3B LookAtMyQuant 3.5–10.6 GB** (`qwen4_lamq`) — ultra-low-RAM (`≤ 4 GB` or `6 GB` tier) Trellis + `O_DIRECT` 6.88 GB PLE format loaded directly from HuggingFace files.
+4. **Qwen4-35B-A3B Tarkh-Mobile 96E-Turbo GGUF** (`qwen4_hybrid`) — pruned 96-expert mobile GGUF loaded directly with OpenAI/Anthropic HTTP server support.
 
 ---
 
@@ -13,6 +14,7 @@ SnapMoE does **not** bundle model weights in this repository. It currently suppo
 | Model Track | Architecture | Engine Binary | Format |
 | :--- | :--- | :--- | :--- |
 | **MiniCPM5-15B-A2.5B** | 28L (`1` dense + `27` MoE), `d=2048`, `32` Q / `2` KV heads (GQA 16:1), `head_dim=128`, gated attention, `160` experts / `top-16` + `1` shared, vocab `130,560`, native **128K** context | `mc5_hybrid` / `mc5_engine` | `.mc5` (MC5 v2) |
+| **Qwen4-35B-A3B (EXL3-16GB, 2.67 bpw)** | 40L Hybrid MoE (`30` GDN + `10` Full-Attn w/ Native QSA + Layer-1 `160M`-row PLE), `256` experts / `top-8`, **Full 248,320-vocab `Q8_0` LM Head on HTP0**, `KL=0.0388 / Top-1=94.26%` | `qwen4_lamq` | Native Lossless EXL3 (`mcg`) + `O_DIRECT` cold blobs & PLE |
 | **Qwen4-35B-A3B (LookAtMyQuant 3.5–10.6 GB)** | 40L Hybrid MoE (`30` Gated DeltaNet + `10` Full Attention with Native QSA Sparse Indexer + Layer-1 `160M`-row N-gram PLE), `d=2048`, `HC=4`, `256` experts / `top-8` + `1` shared, vocab `248,320`, `q8q4`/`q4` lazy KV (**64K–128K**) | `qwen4_lamq` | LAMQ SafeTensors + `.bin` (`O_DIRECT`) |
 | **Qwen4-35B-A3B (Tarkh-Mobile 96E-Turbo)** | 40L Hybrid MoE pruned to `96` experts (`4.74 GiB` active + `5.36 GiB` Flash PLE) | `qwen4_hybrid` | GGUF + optional `.pack` |
 
@@ -134,6 +136,31 @@ hf download RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF \
 
 > On first launch, `qwen4_lamq` builds a pre-decoded HTP0 Q4 dense + 400 NPU super-hot expert cache (`/data/local/tmp/npu-fast/lamq_dense_q4.bin`, ~2.24 GB on disk) so subsequent boots finish in **~2.5–3.8 seconds**.
 
-### B. Tarkh-Mobile 96E-Turbo GGUF (`qwen4_hybrid`)
+### B. Native Lossless EXL3-16GB (`qwen4_lamq`, Highest Coding & Bilingual Quality — `KL=0.0388`, `Top-1=94.26%`)
+
+Instead of re-quantizing experts (which causes double-quantization loss), SnapMoE natively decodes **ExLlamaV3 (`EXL3`, `mcg` codebook)** on ARM64 NEON with **Zero-Weight-Hadamard GEMV/Prefill** (`src/lamq_exl3.h`) and packs all `40×256` routed experts byte-for-byte while skipping the 41 GB BF16 `ngram_embedding` shards (`00001..00009`) by symlinking LookAtMyQuant's 6.3 GB `O_DIRECT` `ple_ngram.bin`:
+
+```bash
+# 1. Download ONLY shards 10..13 (~15.6 GB, skipping 41 GB BF16 PLE shards 01..09)
+hf download Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB \
+    config.json generation_config.json model.safetensors.index.json \
+    model-00010-of-00013.safetensors model-00011-of-00013.safetensors \
+    model-00012-of-00013.safetensors model-00013-of-00013.safetensors \
+    --local-dir ./models/qwen4-exl3-16gb
+
+# 2. Build the OpenMP EXL3 dense reconstructor & pack losslessly (~34s on 4-core CPU!)
+make exl3-so
+python3 scripts/pack_exl3_to_lamq.py \
+    --exl3-dir ./models/qwen4-exl3-16gb \
+    --ref-lamq-dir ./models/qwen4-lamq-3.5gb \
+    --out-dir ./models/qwen4-exl3-16gb-packed \
+    --so-path ./build/libexl3_reconstruct.so
+```
+
+- All `40×256` routed MoE experts keep their **exact original EXL3 `(trellis, suh, svh, K, cb=mcg)` bytes** (zero secondary quantization).
+- `embed_tokens` stays **100% untouched BF16** (top 16K hot tokens in RAM, cold 232K streamed zero-RAM from SSD).
+- `lm_head` (6-bit EXL3 reconstructed) uploads **all 248,320 rows in `Q8_0`** directly onto Hexagon v81 HMX (`Total DSP = 2,709 MB / 3,180 MB`, **0 MB Host RAM, 100.0% full-vocab hit rate** across English, Chinese, code, and math symbols!).
+
+### C. Tarkh-Mobile 96E-Turbo GGUF (`qwen4_hybrid`)
 
 Uses `Qwen4-35B-A3B-Tarkh-Mobile-96E-Turbo-Q4Core-Q2-PV.gguf` and optional `qwen4-dflash2-q4.pack` from [`RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF`](https://huggingface.co/RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF). Supports OpenAI & Anthropic HTTP/SSE serving with shared Claude Code dynamic-parameter normalization (`src/claude_prompt_norm.h`).

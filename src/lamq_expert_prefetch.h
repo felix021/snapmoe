@@ -46,6 +46,7 @@ struct ColdExpertMeta {
     size_t read_bytes = 0;   // 4 KB rounded up for O_DIRECT pread
     FmtId gu_fmt = FMT_RTR2;
     FmtId dn_fmt = FMT_RTR2;
+    bool is_exl3 = false;
     // Sub-part byte offsets inside raw blob (zero memcpy parsing!)
     size_t off_gu_codes = 0, off_gu_scales = 0, off_gu_sout = 0;
     size_t off_dn_codes = 0, off_dn_scales = 0, off_dn_sin = 0, off_dn_sout = 0;
@@ -59,8 +60,10 @@ struct ColdExpertView {
     const uint16_t * dn_scales = nullptr;
     const uint8_t  * dn_sin_bits = nullptr;
     const uint8_t  * dn_sout_bits = nullptr;
+    const uint8_t  * raw_blob = nullptr;
     FmtId gu_fmt = FMT_RTR2;
     FmtId dn_fmt = FMT_RTR2;
+    bool is_exl3 = false;
     int slot_idx = -1;
 };
 
@@ -260,22 +263,25 @@ public:
                 cm.read_bytes = (cm.nbytes + 4095) & ~static_cast<size_t>(4095);
                 cm.gu_fmt = parse_fmt(e.at("gu_fmt").as_str());
                 cm.dn_fmt = parse_fmt(e.at("dn_fmt").as_str());
-                size_t pos = 0;
-                for (const auto & part : e.at("parts").arr) {
-                    const std::string & side = part.at("side").as_str();
-                    const std::string & name = part.at("name").as_str();
-                    size_t nb = static_cast<size_t>(part.at("nbytes").as_i64());
-                    if (side == "gu") {
-                        if (name == "codes") cm.off_gu_codes = pos;
-                        else if (name == "scales") cm.off_gu_scales = pos;
-                        else if (name == "s_out_bits") cm.off_gu_sout = pos;
-                    } else {
-                        if (name == "codes") cm.off_dn_codes = pos;
-                        else if (name == "scales") cm.off_dn_scales = pos;
-                        else if (name == "s_in_bits") cm.off_dn_sin = pos;
-                        else if (name == "s_out_bits") cm.off_dn_sout = pos;
+                cm.is_exl3 = (cm.gu_fmt == FMT_EXL3);
+                if (!cm.is_exl3 && e.has("parts")) {
+                    size_t pos = 0;
+                    for (const auto & part : e.at("parts").arr) {
+                        const std::string & side = part.at("side").as_str();
+                        const std::string & name = part.at("name").as_str();
+                        size_t nb = static_cast<size_t>(part.at("nbytes").as_i64());
+                        if (side == "gu") {
+                            if (name == "codes") cm.off_gu_codes = pos;
+                            else if (name == "scales") cm.off_gu_scales = pos;
+                            else if (name == "s_out_bits") cm.off_gu_sout = pos;
+                        } else {
+                            if (name == "codes") cm.off_dn_codes = pos;
+                            else if (name == "scales") cm.off_dn_scales = pos;
+                            else if (name == "s_in_bits") cm.off_dn_sin = pos;
+                            else if (name == "s_out_bits") cm.off_dn_sout = pos;
+                        }
+                        pos += nb;
                     }
-                    pos += nb;
                 }
                 if (cm.read_bytes > max_blob) max_blob = cm.read_bytes;
                 index_[l].emplace(eid, cm);
@@ -283,11 +289,23 @@ public:
         }
         using_o_direct = all_direct;
 
-        // Allocate 3-Tier Compact 4 KB-aligned slab (+31% more cold slots in same RAM!)
+        // Allocate 3-Tier Compact 4 KB-aligned slab (auto-sized from real cold blob distribution!)
+        std::vector<size_t> all_rbytes;
+        for (int l = 0; l < n_layers_; ++l)
+            for (const auto & kv : index_[l]) all_rbytes.push_back(kv.second.read_bytes);
+        std::sort(all_rbytes.begin(), all_rbytes.end());
         size_t max_s = (max_blob + 4095) & ~static_cast<size_t>(4095);
-        tier_stride_[0] = std::min<size_t>(780ull * 1024ull, max_s);
-        tier_stride_[1] = std::min<size_t>(908ull * 1024ull, max_s);
-        tier_stride_[2] = max_s;
+        if (!all_rbytes.empty()) {
+            size_t q40 = (all_rbytes[all_rbytes.size() * 40 / 100] + 4095) & ~static_cast<size_t>(4095);
+            size_t q70 = (all_rbytes[all_rbytes.size() * 70 / 100] + 4095) & ~static_cast<size_t>(4095);
+            tier_stride_[0] = std::min<size_t>(q40, max_s);
+            tier_stride_[1] = std::min<size_t>(q70, max_s);
+            tier_stride_[2] = max_s;
+        } else {
+            tier_stride_[0] = std::min<size_t>(780ull * 1024ull, max_s);
+            tier_stride_[1] = std::min<size_t>(908ull * 1024ull, max_s);
+            tier_stride_[2] = max_s;
+        }
         size_t budget = static_cast<size_t>(std::max(32, cache_mb)) * 1024ull * 1024ull;
         // Budget split matching real cold expert distribution (44% <=780KB, 21% <=908KB, 35% <=1288KB)
         int c0 = std::max(8, static_cast<int>((budget * 40 / 100) / tier_stride_[0]));
@@ -489,6 +507,8 @@ public:
 
         const uint8_t * base = slots_[s].buf;
         ColdExpertView v;
+        v.raw_blob     = base;
+        v.is_exl3      = meta.is_exl3;
         v.gu_codes     = reinterpret_cast<const uint32_t *>(base + meta.off_gu_codes);
         v.gu_scales    = reinterpret_cast<const uint16_t *>(base + meta.off_gu_scales);
         v.gu_sout_bits = base + meta.off_gu_sout;

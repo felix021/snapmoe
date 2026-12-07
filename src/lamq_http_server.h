@@ -34,6 +34,7 @@
 #include <mutex>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sstream>
 #include <string>
 #include <sys/socket.h>
@@ -56,6 +57,9 @@ public:
         bool enable_dyn_vocab = true;
         bool default_think = false;
         bool enable_sys_ckpt = true; // ~63 MB recurrent checkpoint for instant multi-session system KV reuse!
+        int idle_unload_sec = 300;   // Auto-unload weights + HTP0 DSP after N idle seconds (0 = disable)
+        std::function<void()> on_standby_unload;
+        std::function<bool()> on_standby_reload;
     };
 
 private:
@@ -1151,12 +1155,63 @@ public:
         if (::listen(srv, 16) < 0) {
             std::perror("listen"); ::close(srv); return 1;
         }
-        std::printf("[lamq-http] Listening on http://%s:%d (alias=%s ctx=%d sys_ckpt=%d policy=%d tree=%d)\n",
+        std::printf("[lamq-http] Listening on http://%s:%d (alias=%s ctx=%d sys_ckpt=%d policy=%d tree=%d idle_unload=%ds)\n",
                     cfg_.host.c_str(), cfg_.port, cfg_.alias.c_str(), eng_.opt.max_ctx,
-                    cfg_.enable_sys_ckpt ? 1 : 0, cfg_.enable_policy ? 1 : 0, cfg_.enable_tree ? 1 : 0);
+                    cfg_.enable_sys_ckpt ? 1 : 0, cfg_.enable_policy ? 1 : 0, cfg_.enable_tree ? 1 : 0,
+                    cfg_.idle_unload_sec);
         std::fflush(stdout);
 
+        auto now_s = []() {
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+            return ts.tv_sec + ts.tv_nsec * 1e-9;
+        };
+        double last_active_s = now_s();
+
+        auto enter_standby = [&]() {
+            if (!eng_.is_loaded()) return;
+            double t0 = now_s();
+            sys_ckpt_ = Qwen4LamqEngine::StateCheckpoint{};
+            has_sys_ckpt_ = false;
+            cached_ids_.clear();
+            cached_ids_.shrink_to_fit();
+            suffix_.reset();
+            eng_.unload_to_standby();
+            if (cfg_.on_standby_unload) cfg_.on_standby_unload();
+            size_t rss = read_status_mb("VmRSS:");
+            std::printf("[lamq-http] Idle standby after %ds (freed in %.0fms) | VmRSS=%zuMB DSP=0MB\n",
+                        cfg_.idle_unload_sec, (now_s() - t0) * 1000.0, rss);
+            std::fflush(stdout);
+        };
+
+        auto ensure_awake = [&]() -> bool {
+            if (eng_.is_loaded()) return true;
+            double t0 = now_s();
+            std::printf("[lamq-http] Waking engine from idle standby...\n");
+            std::fflush(stdout);
+            if (!eng_.ensure_loaded()) return false;
+            if (cfg_.on_standby_reload) cfg_.on_standby_reload();
+            size_t rss = read_status_mb("VmRSS:");
+            double dsp = eng_.htp.dsp_total_bytes / 1048576.0;
+            std::printf("[lamq-http] Awake in %.2fs | VmRSS=%zuMB DSP=%.0fMB TotalPhys=%.0fMB\n",
+                        now_s() - t0, rss, dsp, rss + dsp);
+            std::fflush(stdout);
+            return true;
+        };
+
         while (true) {
+            if (cfg_.idle_unload_sec > 0 && eng_.is_loaded()) {
+                struct pollfd pfd{};
+                pfd.fd = srv;
+                pfd.events = POLLIN;
+                int pr = ::poll(&pfd, 1, 5000);
+                if (pr == 0) {
+                    if ((now_s() - last_active_s) >= static_cast<double>(cfg_.idle_unload_sec)) {
+                        enter_standby();
+                    }
+                    continue;
+                }
+                if (pr < 0) continue;
+            }
             sockaddr_in cli{};
             socklen_t clen = sizeof(cli);
             int fd = ::accept(srv, reinterpret_cast<sockaddr *>(&cli), &clen);
@@ -1170,7 +1225,9 @@ public:
                     send_json(fd, 200, "{}");
                 } else if (method == "GET" && (path == "/health" || path == "/v1/health")) {
                     std::ostringstream h;
-                    h << "{\"status\":\"ok\",\"model\":\"" << json_escape(cfg_.alias)
+                    h << "{\"status\":\"ok\",\"loaded\":" << (eng_.is_loaded() ? "true" : "false")
+                      << ",\"idle_unload_sec\":" << cfg_.idle_unload_sec
+                      << ",\"model\":\"" << json_escape(cfg_.alias)
                       << "\",\"ctx\":" << eng_.opt.max_ctx << ",\"pos\":" << eng_.pos() << "}";
                     send_json(fd, 200, h.str());
                 } else if (method == "GET" && (path == "/v1/models" || path == "/models")) {
@@ -1187,9 +1244,11 @@ public:
                     } catch (...) {}
                     send_json(fd, 200, "{\"input_tokens\":" + std::to_string(n_tok) + "}");
                 } else if (method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions")) {
-                    handle_openai_chat(fd, body);
+                    if (!ensure_awake()) send_json(fd, 503, R"({"error":{"message":"Engine reload failed"}})");
+                    else { handle_openai_chat(fd, body); last_active_s = now_s(); }
                 } else if (method == "POST" && (path == "/v1/messages" || path == "/messages")) {
-                    handle_anthropic_messages(fd, body);
+                    if (!ensure_awake()) send_json(fd, 503, R"({"error":{"message":"Engine reload failed"}})");
+                    else { handle_anthropic_messages(fd, body); last_active_s = now_s(); }
                 } else {
                     send_json(fd, 404, R"({"error":{"message":"Not found"}})");
                 }

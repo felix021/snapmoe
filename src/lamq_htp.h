@@ -17,6 +17,7 @@
 #include "ggml-backend.h"
 #include "ggml-alloc.h"
 #include "lamq_codec.h"
+#include "lamq_exl3.h"
 #include "pool.hpp"
 
 #include <algorithm>
@@ -582,45 +583,75 @@ struct LamqHtpEngine {
                     decode_linear_to_htp(pool, e.sub, lmeta.at(e.sub), lst, steering, luts, l,
                                          static_cast<uint8_t *>(e.t->data), e.M_pad, e.use_q8);
                 }
-                // Select top NPU_HOT_PER_LAYER hot experts (prioritizing rtr3/rtr4 + fast-router norm!)
-                // and decode with baked R_in/R_out directly into HTP0 Q4_0!
-                std::vector<float> gu_s_in, rf_w;
-                tensor_to_f32(lst.get("exp.gu.s_in"), gu_s_in);
-                const auto & gf_t = lst.get("exp.gu.fmt");
-                const auto & df_t = lst.get("exp.dn.fmt");
-                const auto & gs_t = lst.get("exp.gu.hot_slot");
-                const auto & ds_t = lst.get("exp.dn.hot_slot");
-                const int32_t * g_slots = reinterpret_cast<const int32_t *>(gs_t.ptr);
-                const int32_t * d_slots = reinterpret_cast<const int32_t *>(ds_t.ptr);
-                char rfk[64]; std::snprintf(rfk, sizeof(rfk), "split.routers.fast.layer_%02d", l);
-                if (steering.has(rfk)) tensor_to_f32(steering.get(rfk), rf_w);
-                std::vector<std::pair<float, int>> cand;
-                for (int e = 0; e < E; ++e) {
-                    if (g_slots[e] < 0) continue;
-                    float rnorm = 0.0f;
-                    if (rf_w.size() >= static_cast<size_t>(E) * D) {
-                        const float * rw = rf_w.data() + static_cast<size_t>(e) * D;
-                        for (int j = 0; j < D; ++j) rnorm += rw[j] * rw[j];
-                        rnorm = std::sqrt(rnorm);
+                // Select top NPU_HOT_PER_LAYER hot experts and decode into HTP0 Q4_0!
+                const bool is_exl3_layer = layer_metas[l].at("experts").has("is_exl3") &&
+                                           layer_metas[l].at("experts").at("is_exl3").as_bool();
+                if (is_exl3_layer) {
+                    const auto & hs_t = lst.get("exp.exl3.hot_slot");
+                    const auto & ho_t = lst.get("exp.exl3.hot_offsets");
+                    const auto & hb_t = lst.get("exp.exl3.hot_blob");
+                    const int32_t * h_slots = reinterpret_cast<const int32_t *>(hs_t.ptr);
+                    const int64_t * h_offs  = reinterpret_cast<const int64_t *>(ho_t.ptr);
+                    std::vector<std::pair<int, int>> cand; // (slot_rank, eid)
+                    for (int e = 0; e < E; ++e) {
+                        if (h_slots[e] >= 0) cand.push_back({h_slots[e], e});
                     }
-                    // Prioritize rtr3/rtr4 hot experts first (slowest on CPU, largest CPU RAM savings!) + fast-router norm
-                    float score = static_cast<float>(gf_t.ptr[e] + df_t.ptr[e]) * 100.0f + rnorm;
-                    cand.push_back({score, e});
-                }
-                std::sort(cand.begin(), cand.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
-                const int take = std::min(NPU_HOT_PER_LAYER, static_cast<int>(cand.size()));
-                for (int k = 0; k < take; ++k) {
-                    int eid = cand[k].second;
-                    layers[l].npu_exps[k].eid = eid;
-                    layers[l].eid_to_npu[eid] = static_cast<int8_t>(k);
-                    decode_hot_expert_to_htp_q4(
-                        pool, lst, luts, gu_s_in, eid,
-                        static_cast<FmtId>(gf_t.ptr[eid]), static_cast<FmtId>(df_t.ptr[eid]),
-                        g_slots[eid], d_slots[eid],
-                        static_cast<uint8_t *>(layers[l].npu_exps[k].g->data),
-                        static_cast<uint8_t *>(layers[l].npu_exps[k].u->data),
-                        static_cast<uint8_t *>(layers[l].npu_exps[k].d->data),
-                        D, MI);
+                    std::sort(cand.begin(), cand.end());
+                    const int take = std::min(NPU_HOT_PER_LAYER, static_cast<int>(cand.size()));
+                    pool.parallel_steal(take, 1, [&](int k0, int k1) {
+                        for (int k = k0; k < k1; ++k) {
+                            int eid = cand[k].second;
+                            int sl  = cand[k].first;
+                            layers[l].npu_exps[k].eid = eid;
+                            layers[l].eid_to_npu[eid] = static_cast<int8_t>(k);
+                            const uint8_t * blob = hb_t.ptr + static_cast<size_t>(h_offs[sl]);
+                            exl3_expert_to_htp_q4_rowmajor(
+                                blob,
+                                static_cast<uint8_t *>(layers[l].npu_exps[k].g->data),
+                                static_cast<uint8_t *>(layers[l].npu_exps[k].u->data),
+                                static_cast<uint8_t *>(layers[l].npu_exps[k].d->data),
+                                D, MI);
+                        }
+                    });
+                } else {
+                    std::vector<float> gu_s_in, rf_w;
+                    tensor_to_f32(lst.get("exp.gu.s_in"), gu_s_in);
+                    const auto & gf_t = lst.get("exp.gu.fmt");
+                    const auto & df_t = lst.get("exp.dn.fmt");
+                    const auto & gs_t = lst.get("exp.gu.hot_slot");
+                    const auto & ds_t = lst.get("exp.dn.hot_slot");
+                    const int32_t * g_slots = reinterpret_cast<const int32_t *>(gs_t.ptr);
+                    const int32_t * d_slots = reinterpret_cast<const int32_t *>(ds_t.ptr);
+                    char rfk[64]; std::snprintf(rfk, sizeof(rfk), "split.routers.fast.layer_%02d", l);
+                    if (steering.has(rfk)) tensor_to_f32(steering.get(rfk), rf_w);
+                    std::vector<std::pair<float, int>> cand;
+                    for (int e = 0; e < E; ++e) {
+                        if (g_slots[e] < 0) continue;
+                        float rnorm = 0.0f;
+                        if (rf_w.size() >= static_cast<size_t>(E) * D) {
+                            const float * rw = rf_w.data() + static_cast<size_t>(e) * D;
+                            for (int j = 0; j < D; ++j) rnorm += rw[j] * rw[j];
+                            rnorm = std::sqrt(rnorm);
+                        }
+                        // Prioritize rtr3/rtr4 hot experts first (slowest on CPU, largest CPU RAM savings!) + fast-router norm
+                        float score = static_cast<float>(gf_t.ptr[e] + df_t.ptr[e]) * 100.0f + rnorm;
+                        cand.push_back({score, e});
+                    }
+                    std::sort(cand.begin(), cand.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+                    const int take = std::min(NPU_HOT_PER_LAYER, static_cast<int>(cand.size()));
+                    for (int k = 0; k < take; ++k) {
+                        int eid = cand[k].second;
+                        layers[l].npu_exps[k].eid = eid;
+                        layers[l].eid_to_npu[eid] = static_cast<int8_t>(k);
+                        decode_hot_expert_to_htp_q4(
+                            pool, lst, luts, gu_s_in, eid,
+                            static_cast<FmtId>(gf_t.ptr[eid]), static_cast<FmtId>(df_t.ptr[eid]),
+                            g_slots[eid], d_slots[eid],
+                            static_cast<uint8_t *>(layers[l].npu_exps[k].g->data),
+                            static_cast<uint8_t *>(layers[l].npu_exps[k].u->data),
+                            static_cast<uint8_t *>(layers[l].npu_exps[k].d->data),
+                            D, MI);
+                    }
                 }
                 lst.close(); // Immediately evicts layer_XX_packed.safetensors page cache!
             }
@@ -1031,6 +1062,11 @@ struct LamqHtpEngine {
         const float * const * dn_sout_ptrs = nullptr;
         const int * const * tok_idx_ptrs = nullptr;
         const float * const * tok_w_ptrs = nullptr;
+        // Optional EXL3 Zero-Weight-Hadamard per-expert FP16 H128 sign/scale vectors:
+        const uint16_t * const * exl3_g_svh = nullptr;
+        const uint16_t * const * exl3_u_svh = nullptr;
+        const uint16_t * const * exl3_d_suh = nullptr;
+        const uint16_t * const * exl3_d_svh = nullptr;
     };
 
     void exec_pp_chunks_pipelined(
@@ -1045,16 +1081,35 @@ struct LamqHtpEngine {
 
         auto do_out_and_scatter = [&](const PpChunkView & pv, ggml_tensor * const * py2, int p_tot_t, const int * p_off_c) {
             if (pp_out_buf.size() < static_cast<size_t>(p_tot_t) * D) pp_out_buf.resize(static_cast<size_t>(p_tot_t) * D);
-            pool.parallel_steal(pv.nc, 1, [&](int c0, int c1) {
-                for (int c = c0; c < c1; ++c) {
-                    const float * yp = static_cast<const float *>(py2[c]->data);
-                    const float * dso = pv.dn_sout_ptrs[c];
-                    for (int t = 0; t < pv.cnts[c]; ++t) {
-                        rht_out_f32(yp + static_cast<size_t>(t) * D, dso,
-                                    pp_out_buf.data() + static_cast<size_t>(p_off_c[c] + t) * D, D);
+            if (pv.exl3_d_svh != nullptr) {
+                pool.parallel_steal(pv.nc, 1, [&](int c0, int c1) {
+                    for (int c = c0; c < c1; ++c) {
+                        const float * yp = static_cast<const float *>(py2[c]->data);
+                        const uint16_t * svh = pv.exl3_d_svh[c];
+                        for (int t = 0; t < pv.cnts[c]; ++t) {
+                            float * dst_row = pp_out_buf.data() + static_cast<size_t>(p_off_c[c] + t) * D;
+                            std::memcpy(dst_row, yp + static_cast<size_t>(t) * D, static_cast<size_t>(D) * 4);
+                            exl3_post_had128_f32(dst_row, svh, dst_row, D);
+                        }
                     }
+                });
+            } else if (pv.dn_sout_ptrs != nullptr) {
+                pool.parallel_steal(pv.nc, 1, [&](int c0, int c1) {
+                    for (int c = c0; c < c1; ++c) {
+                        const float * yp = static_cast<const float *>(py2[c]->data);
+                        const float * dso = pv.dn_sout_ptrs[c];
+                        for (int t = 0; t < pv.cnts[c]; ++t) {
+                            rht_out_f32(yp + static_cast<size_t>(t) * D, dso,
+                                        pp_out_buf.data() + static_cast<size_t>(p_off_c[c] + t) * D, D);
+                        }
+                    }
+                });
+            } else {
+                for (int c = 0; c < pv.nc; ++c) {
+                    std::memcpy(pp_out_buf.data() + static_cast<size_t>(p_off_c[c]) * D,
+                                py2[c]->data, static_cast<size_t>(pv.cnts[c]) * D * 4);
                 }
-            });
+            }
             // Contiguous Token-Partitioned Parallel NEON Scatter (100% sequential 8KB row writes, 0 stride aliasing!)
             int max_tb = 0;
             for (int c = 0; c < pv.nc; ++c) {
@@ -1151,26 +1206,43 @@ struct LamqHtpEngine {
             if (pp_mid_buf.size() < static_cast<size_t>(tot_t) * MI) pp_mid_buf.resize(static_cast<size_t>(tot_t) * MI);
             pool.parallel_steal(v.nc, 1, [&](int c0, int c1) {
                 float buf_gu[1024];
+                const bool use_exl3 = (v.exl3_g_svh != nullptr);
+                const bool use_rht  = (!use_exl3 && v.gu_sout_ptrs != nullptr);
                 for (int c = c0; c < c1; ++c) {
                     const float * yp = static_cast<const float *>(ys[c]->data);
-                    const float * gso = v.gu_sout_ptrs[c];
-                    const float * dsi = v.dn_sin_ptrs[c];
+                    const float * gso = use_rht ? v.gu_sout_ptrs[c] : nullptr;
+                    const float * dsi = use_rht ? v.dn_sin_ptrs[c] : nullptr;
                     for (int t = 0; t < v.cnts[c]; ++t) {
-                        rht_out_f32(yp + static_cast<size_t>(t) * (2 * MI), gso, buf_gu, 2 * MI);
+                        const float * src_gu = yp + static_cast<size_t>(t) * (2 * MI);
+                        if (use_exl3) {
+                            std::memcpy(buf_gu, src_gu, static_cast<size_t>(2 * MI) * 4);
+                            exl3_post_had128_f32(buf_gu,      v.exl3_g_svh[c], buf_gu,      MI);
+                            exl3_post_had128_f32(buf_gu + MI, v.exl3_u_svh[c], buf_gu + MI, MI);
+                            src_gu = buf_gu;
+                        } else if (use_rht) {
+                            rht_out_f32(src_gu, gso, buf_gu, 2 * MI);
+                            src_gu = buf_gu;
+                        }
                         float * dst_m = pp_mid_buf.data() + static_cast<size_t>(off_c[c] + t) * MI;
 #if defined(__aarch64__)
                         for (int i = 0; i < MI; i += 4) {
-                            float32x4_t gv = vld1q_f32(buf_gu + i);
-                            float32x4_t uv = vld1q_f32(buf_gu + MI + i);
+                            float32x4_t gv = vld1q_f32(src_gu + i);
+                            float32x4_t uv = vld1q_f32(src_gu + MI + i);
                             vst1q_f32(dst_m + i, vmulq_f32(fast_silu_f32x4(gv), uv));
                         }
 #else
                         for (int i = 0; i < MI; ++i) {
-                            float g = buf_gu[i];
-                            dst_m[i] = (g / (1.0f + std::exp(-g))) * buf_gu[MI + i];
+                            float g = src_gu[i];
+                            dst_m[i] = (g / (1.0f + std::exp(-g))) * src_gu[MI + i];
                         }
 #endif
-                        rht_in_f32(dst_m, dsi, dst_m, MI);
+                        if (use_exl3) {
+                            float tmp_m[512];
+                            exl3_pre_had128_f32(dst_m, v.exl3_d_suh[c], tmp_m, MI);
+                            std::memcpy(dst_m, tmp_m, static_cast<size_t>(MI) * 4);
+                        } else if (use_rht) {
+                            rht_in_f32(dst_m, dsi, dst_m, MI);
+                        }
                     }
                 }
             });
