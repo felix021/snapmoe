@@ -345,7 +345,7 @@ int main(int argc, char ** argv) {
                         auto gv = [&](int) -> lamq::LamqHtpEngine::PpChunkView {
                             return { nc, cnts, xr_ptrs, gso_ptrs, dsi_ptrs, dso_ptrs, ti_ptrs, tw_ptrs };
                         };
-                        auto pn = [&](int, int slot) { transcode(slot); };
+                        auto pn = [&](int, int slot, int phase, const std::atomic<bool> *) { if (phase != 0) transcode(slot); };
                         eng.htp.exec_pp_chunks_pipelined(pool, 2, gv, pn, out_b.data());
                     } else {
                         std::vector<int> active;
@@ -482,8 +482,9 @@ int main(int argc, char ** argv) {
                     static_cast<unsigned long long>(dr), dmb, eng.cold_store.stat_stall_ms,
                     eng.ple.total_ms, static_cast<unsigned long long>(eng.ple.disk_reads.load()),
                     eng.ple.disk_bytes.load() / 1024.0);
-        std::printf("[profile] htp_dense=%.0fms htp_npu_hot=%.0fms htp_moe=%.0fms htp_lm=%.0fms | attn=%.0fms (gdn=%.0f fa=%.0f) moe=%.0fms (ready=%.0f cold=%.0f npu_w=%.0f) hc=%.0fms lm=%.0fms pf=%.0fms (hot_lm=%llu/%llu)\n",
-                    eng.htp.p_dense_ms, eng.htp.p_npu_hot_ms, eng.htp.p_moe_ms, eng.htp.p_lm_ms,
+        std::printf("[profile] htp_dense=%.0fms htp_npu_hot=%.0fms htp_moe=%.0fms (gu=%.0f mid=%.0f dn=%.0f out=%.0f) htp_lm=%.0fms | attn=%.0fms (gdn=%.0f fa=%.0f) moe=%.0fms (ready=%.0f cold=%.0f npu_w=%.0f) hc=%.0fms lm=%.0fms pf=%.0fms (hot_lm=%llu/%llu)\n",
+                    eng.htp.p_dense_ms, eng.htp.p_npu_hot_ms, eng.htp.p_moe_ms,
+                    eng.htp.p_pp_gu_ms, eng.htp.p_pp_mid_ms, eng.htp.p_pp_dn_ms, eng.htp.p_pp_out_ms, eng.htp.p_lm_ms,
                     eng.prof_attn_ms, eng.prof_gdn_ms, eng.prof_fa_ms, eng.prof_moe_ms, eng.prof_moe_ready_ms, eng.prof_moe_cold_ms, eng.prof_moe_npu_wait_ms,
                     eng.prof_hc_ms, eng.prof_lm_ms, eng.prof_prefetch_ms,
                     static_cast<unsigned long long>(eng.stat_lm_hot_hits),

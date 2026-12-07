@@ -1073,7 +1073,7 @@ struct LamqHtpEngine {
         qc::ThreadPool & pool,
         int n_ch,
         const std::function<PpChunkView(int slot)> & get_view,
-        const std::function<void(int ch_idx, int dst_slot)> & prep_fn,
+        const std::function<void(int ch_idx, int dst_slot, int phase, const std::atomic<bool> * stop_flag)> & prep_fn,
         float * out_b
     ) {
         if (n_ch <= 0) return;
@@ -1268,7 +1268,7 @@ struct LamqHtpEngine {
             }
             if (ch + 1 < n_ch && prep_fn) {
                 worker.launch([&]() { ggml_backend_graph_compute(be, gf2); });
-                prep_fn(ch + 1, nxt);
+                prep_fn(ch + 1, nxt, /*phase=*/-1, nullptr);
                 worker.wait();
             } else {
                 ggml_backend_graph_compute(be, gf2);

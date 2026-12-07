@@ -148,9 +148,10 @@ All measurements below ran on **OnePlus 15 (SM8850)** with `--router-mode stock`
 
 | Workload | Measured Speed | Acceptance / Hit Rate | Physical Memory (`VmRSS + DSP`) | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **1K Real Prefill (`1,024 tok`)** | **40.44 tok/s** (warm) / **34.90 tok/s** (cold) | `hot_lm = 100%` (`htp_lm = 8 ms`) | `4,946–4,982 MB` | Zero-Weight-Hadamard `W_hat → HTP0 Q4_0` Ping-Pong MoE (`stall = 243–461 ms` for `7.8 GB` `O_DIRECT` reads) |
-| **Python `quicksort` Decode (`--chat`)** | **7.70 tok/s** (`512 MB` cold) | `70.4%` (`3.59 tok/step`) | **`4,187 MB`** (`Swap=0`) | Zero-Weight-Hadamard NEON `mcg` (`vpaddq_f16`), `2.29 ms/expert` 1-core `B=1` |
-| **Chinese Train Math (`--chat`, 154 tok)** | **6.90 tok/s** (`1024 MB` cold) | `57.2%` (`3.58 tok/step`), **`hot_lm=237/237 (100%)`** | `4,820 MB` | 100% clean Chinese + `÷`/`×` + exact math (`90 分钟`, `180 公里`) via Full 248K `Q8_0` LM Head |
+| **1K Real Prefill (`1,024 tok`, `--mid-cores 6T`)** | **125.71–131.27 tok/s** (warm) / **97.43 tok/s** (cold) | `hot_lm = 100%` (`htp_lm = 8 ms`) | `5,229 MB` (`Swap=0`, `majflt=0`) | 64 KB L1D-resident fixed-scale (`d=0.42`, `cos=0.9948`) `W_hat → HTP0 Q4_0` LUT transcoder (`1.45–1.67 ms/expert` 1-core) + ready-first stealing + `--io-threads 8` (`htp_moe = 4.10–4.35 s`, **3.25×** over initial scalar transcoder's `40.44 tok/s`) |
+| **1K Real Prefill (`1,024 tok`, All-Core `8T`)** | **133.81 tok/s** (warm) / **91.40 tok/s** (cold) | `hot_lm = 100%` (`htp_lm = 8 ms`) | `5,224 MB` (`Swap=0`, `majflt=0`) | `htp_moe = 3,975 ms`, `attn = 1,354 ms`, `cold_io = 7.64 GB` (`stall = 677 ms`) |
+| **Python `quicksort` Decode (`--chat`, idle phone)** | **10.41 tok/s** (`1024 MB` cold, `6T mid`) | **`80.0%`** (`5.13 tok/step`), `hot_lm = 191/191` | **`5,070 MB`** (`Swap=0`) | Zero-Weight-Hadamard NEON `mcg` (`vpaddq_f16`), `2.29 ms/expert` 1-core `B=1` |
+| **Chinese Train Math (`--chat`, idle phone)** | **6.97 tok/s** (`1024 MB` cold, `6T mid`) | `51.7%` (`2.70 tok/step`), **`hot_lm = 196/197 (99.5%)`** | `5,083 MB` (`Swap=0`) | 100% clean Chinese + LaTeX + exact math via Full 248K `Q8_0` LM Head |
 | **Idle Auto-Standby (`--idle-unload-sec 300`)** | **0.0% CPU / 0 mW NPU** | Freed in **`274 ms`** | **`13 MB` VmRSS + `0 MB` DSP** | **99.7% memory released**; transparent auto-wake in **`3.27–5.04 s`** on next HTTP request |
 
 ### Live 3-Turn Pi Agent Coding + Execution Telemetry (`qwen4_lamq --serve -c 65536`, `127.0.0.1:18081`)

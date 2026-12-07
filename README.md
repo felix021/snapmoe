@@ -70,7 +70,7 @@ SnapMoE is a lightweight, standalone C++17/C++20 inference engine built for runn
 | **Python Code Decode (`quicksort`)** | 6 GB (`1792 MB`) | **25.57 tok/s** | `76.4%` (`5.79 tok/step`) | `5,378 MB` (`Swap=0`) | **+37.5%** vs static `0.50` (`18.59 t/s`), **3.03×** vs AR (`8.45 t/s`) |
 | **Chinese Tech Q&A (`stock` router)** | 6 GB (`1792 MB`) | **10.46 tok/s** | `58.6%` (`2.97 tok/step`) | `5,389 MB` (`Swap=0`) | **+36.9%** vs static `0.50` (`7.64 t/s`), `dyn_vocab=35`, `tree=7 (b_wins=1)` |
 | **Live Pi Agent (HTTP SSE, `ctx=64K`)** | 6 GB (`1792 MB`) | **105.9 t/s** pp / **16.6 t/s** dec | `79.5%` (`171/215`) | `5,487 MB` (`Swap=0`) | Native `write` tool call (`tools=1`), Turn 2 **83.6% KV+GDN prefix reuse** (`1335/1596`) via System Checkpoint |
-| **Native EXL3-16GB (2.67 bpw, `stock`)** | **EXL3 (`1024 MB`)** | **40.4 t/s** 1K pp / **7.7–7.9 t/s** code | **`70.4–76.5%`** | `4.7–5.1 GB` (**`13 MB` idle**) | Full 248K `Q8_0` LM Head (`100%` CN/EN/math), live 3-turn Pi Agent `write`+`bash` passed all tests, `274 ms` idle standby |
+| **Native EXL3-16GB (2.67 bpw, `stock`)** | **EXL3 (`1024 MB`)** | **125.7–133.8 t/s** 1K pp / **10.41 t/s** code | **`80.0%`** (`5.13 t/step`) | `5.07–5.23 GB` (`Swap=0`, **`13 MB` idle**) | 64 KB L1D LUT transcoder + ready-first Ping-Pong (`--io-threads 8`), Full 248K `Q8_0` LM Head, live 3-turn Pi Agent passed, `274 ms` idle standby |
 
 See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete breakdown, A/B ablations, and telemetry.
 

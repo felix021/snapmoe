@@ -71,7 +71,7 @@ SnapMoE 是一个轻量、零框架臃肿的独立 C++17/C++20 推理引擎，�
 | **Python 代码生成（`quicksort`）** | 6 GB (`1792 MB`) | **25.57 tok/s** | `76.4%` (`5.79 tok/step`) | `5,378 MB` (`Swap=0`) | 相对旧静态阈值 `18.59 t/s` **+37.5%**，相对无投机 `8.45 t/s` **3.03×** |
 | **中文技术问答（`stock` router）** | 6 GB (`1792 MB`) | **10.46 tok/s** | `58.6%` (`2.97 tok/step`) | `5,389 MB` (`Swap=0`) | 相对旧静态阈值 `7.64 t/s` **+36.9%**，`dyn_vocab=35`，`tree=7 (b_wins=1)` |
 | **Pi Agent 真机实跑（HTTP SSE, `ctx=64K`）** | 6 GB (`1792 MB`) | **105.9 t/s** pp / **16.6 t/s** dec | `79.5%` (`171/215`) | `5,487 MB` (`Swap=0`) | 原生调用 `write` 工具落盘 `qsort.py`，次轮系统 Checkpoint 复用 **83.6%**（`1335/1596`） |
-| **原生无损 EXL3-16GB（2.67 bpw, `stock`）** | **EXL3 (`1024 MB`)** | **40.4 t/s** 1K pp / **7.7–7.9 t/s** 代码 | **`70.4–76.5%`** | `4.7–5.1 GB`（**待机 `13 MB`**） | 全量 248K `Q8_0` LM Head（中英数 100% 命中），真机跑通 3 轮 Pi Agent `write`+`bash` 全部单测通过，空闲 `274 ms` 卸载至 `0 MB` DSP |
+| **原生无损 EXL3-16GB（2.67 bpw, `stock`）** | **EXL3 (`1024 MB`)** | **125.7–133.8 t/s** 1K pp / **10.41 t/s** 代码 | **`80.0%`**（`5.13 t/step`） | `5.07–5.23 GB`（`Swap=0`，**待机 `13 MB`**） | 64 KB L1D 查表转码 + 就绪优先 Ping-Pong（`--io-threads 8`），全量 248K `Q8_0` LM Head，3 轮 Pi Agent 实测通过，空闲 `274 ms` 卸载至 `0 MB` DSP |
 
 更多细节（含 MiniCPM5 `Q4` `--ram-mb` 四档扫描、Qwen4 投机解码消融与温控遥测）见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 

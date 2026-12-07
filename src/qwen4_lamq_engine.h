@@ -3773,9 +3773,15 @@ public:
             }
 
             // Helper: transcode up to PP_CHUNK experts into HTP0 slot `s`
+            // Dual-phase GU+DN overlap with ready-first non-blocking stealing:
+            //   - phase 0 (during GU(ch)): each thread claims <=1 ALREADY-READY expert (0 UFS stall, 0 GU overshoot!)
+            //   - phase 1 (during DN(ch)): finishes remaining experts (ready-first, then cold-wait), cutting 3 waves -> 2 waves!
             struct ChunkPrep {
                 int nc = 0;
+                int c_start = 0;
                 int cnts[LamqHtpEngine::PP_CHUNK]{};
+                int c_toff[LamqHtpEngine::PP_CHUNK]{};
+                std::atomic<uint8_t> claimed[LamqHtpEngine::PP_CHUNK];
                 std::vector<float> xr_packed;
                 std::vector<float> gu_souts, dn_sins, dn_souts;
                 std::vector<uint16_t> exl3_g_svh, exl3_u_svh, exl3_d_suh, exl3_d_svh;
@@ -3791,118 +3797,157 @@ public:
                 const float * tw_ptrs[LamqHtpEngine::PP_CHUNK]{};
             };
 
-            auto prep_chunk = [&](int slot, int c_start, int nc, ChunkPrep & cp) {
-                cp.nc = nc;
-                int tot_t = 0;
-                for (int c = 0; c < nc; ++c) { cp.cnts[c] = static_cast<int>(exp_toks[htp_exps[c_start + c]].size()); tot_t += cp.cnts[c]; }
-                cp.xr_packed.resize(static_cast<size_t>(tot_t) * H);
-                if (he.is_exl3) {
-                    cp.exl3_g_svh.resize(static_cast<size_t>(nc) * MI);
-                    cp.exl3_u_svh.resize(static_cast<size_t>(nc) * MI);
-                    cp.exl3_d_suh.resize(static_cast<size_t>(nc) * MI);
-                    cp.exl3_d_svh.resize(static_cast<size_t>(nc) * H);
-                } else {
-                    cp.gu_souts.resize(static_cast<size_t>(nc) * 2 * MI);
-                    cp.dn_sins.resize(static_cast<size_t>(nc) * MI);
-                    cp.dn_souts.resize(static_cast<size_t>(nc) * H);
-                }
-                int toff = 0;
-                int c_toff[LamqHtpEngine::PP_CHUNK]{};
-                for (int c = 0; c < nc; ++c) {
-                    int e = htp_exps[c_start + c];
-                    c_toff[c] = toff;
-                    cp.xr_ptrs[c] = cp.xr_packed.data() + static_cast<size_t>(toff) * H;
-                    toff += cp.cnts[c];
+            auto prep_chunk = [&](int slot, int c_start, int nc, ChunkPrep & cp,
+                                  int phase = -1, const std::atomic<bool> * stop_flag = nullptr) {
+                if (phase <= 0) {
+                    cp.nc = nc;
+                    cp.c_start = c_start;
+                    for (int c = 0; c < nc; ++c) cp.claimed[c].store(0, std::memory_order_relaxed);
+                    int tot_t = 0;
+                    for (int c = 0; c < nc; ++c) { cp.cnts[c] = static_cast<int>(exp_toks[htp_exps[c_start + c]].size()); tot_t += cp.cnts[c]; }
+                    cp.xr_packed.resize(static_cast<size_t>(tot_t) * H);
                     if (he.is_exl3) {
-                        cp.exl3_g_svh_p[c] = cp.exl3_g_svh.data() + static_cast<size_t>(c) * MI;
-                        cp.exl3_u_svh_p[c] = cp.exl3_u_svh.data() + static_cast<size_t>(c) * MI;
-                        cp.exl3_d_suh_p[c] = cp.exl3_d_suh.data() + static_cast<size_t>(c) * MI;
-                        cp.exl3_d_svh_p[c] = cp.exl3_d_svh.data() + static_cast<size_t>(c) * H;
+                        cp.exl3_g_svh.resize(static_cast<size_t>(nc) * MI);
+                        cp.exl3_u_svh.resize(static_cast<size_t>(nc) * MI);
+                        cp.exl3_d_suh.resize(static_cast<size_t>(nc) * MI);
+                        cp.exl3_d_svh.resize(static_cast<size_t>(nc) * H);
                     } else {
-                        cp.gso_ptrs[c] = cp.gu_souts.data() + static_cast<size_t>(c) * 2 * MI;
-                        cp.dsi_ptrs[c] = cp.dn_sins.data()  + static_cast<size_t>(c) * MI;
-                        cp.dso_ptrs[c] = cp.dn_souts.data() + static_cast<size_t>(c) * H;
+                        cp.gu_souts.resize(static_cast<size_t>(nc) * 2 * MI);
+                        cp.dn_sins.resize(static_cast<size_t>(nc) * MI);
+                        cp.dn_souts.resize(static_cast<size_t>(nc) * H);
                     }
-                    cp.ti_ptrs[c]  = exp_toks[e].data();
-                    cp.tw_ptrs[c]  = exp_ws[e].data();
+                    int toff = 0;
+                    for (int c = 0; c < nc; ++c) {
+                        int e = htp_exps[c_start + c];
+                        cp.c_toff[c] = toff;
+                        cp.xr_ptrs[c] = cp.xr_packed.data() + static_cast<size_t>(toff) * H;
+                        toff += cp.cnts[c];
+                        if (he.is_exl3) {
+                            cp.exl3_g_svh_p[c] = cp.exl3_g_svh.data() + static_cast<size_t>(c) * MI;
+                            cp.exl3_u_svh_p[c] = cp.exl3_u_svh.data() + static_cast<size_t>(c) * MI;
+                            cp.exl3_d_suh_p[c] = cp.exl3_d_suh.data() + static_cast<size_t>(c) * MI;
+                            cp.exl3_d_svh_p[c] = cp.exl3_d_svh.data() + static_cast<size_t>(c) * H;
+                        } else {
+                            cp.gso_ptrs[c] = cp.gu_souts.data() + static_cast<size_t>(c) * 2 * MI;
+                            cp.dsi_ptrs[c] = cp.dn_sins.data()  + static_cast<size_t>(c) * MI;
+                            cp.dso_ptrs[c] = cp.dn_souts.data() + static_cast<size_t>(c) * H;
+                        }
+                        cp.ti_ptrs[c]  = exp_toks[e].data();
+                        cp.tw_ptrs[c]  = exp_ws[e].data();
+                    }
                 }
 
-                // Parallel gather xr_packed + transcode -> HTP0 Q4_0 32x32 tiles!
-                pool_.parallel_steal(nc, 1, [&](int i0, int i1) {
-                    for (int c = i0; c < i1; ++c) {
-                        int e = htp_exps[c_start + c];
-                        if (he.is_exl3) {
-                            auto do_exl3_blob = [&](const uint8_t * blob) {
-                                const auto * hdr = reinterpret_cast<const Exl3ExpertHeader *>(blob);
-                                const uint16_t * g_suh = reinterpret_cast<const uint16_t *>(blob + hdr->off_g_suh);
-                                std::memcpy(cp.exl3_g_svh.data() + static_cast<size_t>(c) * MI, blob + hdr->off_g_svh, static_cast<size_t>(MI) * 2);
-                                std::memcpy(cp.exl3_u_svh.data() + static_cast<size_t>(c) * MI, blob + hdr->off_u_svh, static_cast<size_t>(MI) * 2);
-                                std::memcpy(cp.exl3_d_suh.data() + static_cast<size_t>(c) * MI, blob + hdr->off_d_suh, static_cast<size_t>(MI) * 2);
-                                std::memcpy(cp.exl3_d_svh.data() + static_cast<size_t>(c) * H,  blob + hdr->off_d_svh, static_cast<size_t>(H) * 2);
-                                for (int t = 0; t < cp.cnts[c]; ++t) {
-                                    exl3_pre_had128_f32(x_in + static_cast<size_t>(exp_toks[e][t]) * H, g_suh,
-                                                        cp.xr_packed.data() + static_cast<size_t>(c_toff[c] + t) * H, H);
-                                }
-                                exl3_expert_what_to_htp_q4_tiled(blob,
-                                                                 static_cast<uint8_t *>(htp.pp_gu[slot][c]->data),
-                                                                 static_cast<uint8_t *>(htp.pp_dn[slot][c]->data), H, MI);
-                            };
-                            if (he.is_hot(e)) {
-                                do_exl3_blob(he.exl3_blob(e));
-                            } else {
-                                auto v = cold_store.acquire_expert(l, e);
-                                do_exl3_blob(v.raw_blob);
-                                cold_store.release_expert(v.slot_idx);
+                if (stop_flag && stop_flag->load(std::memory_order_acquire)) return;
+
+                auto run_expert = [&](int c) {
+                    const int e = htp_exps[cp.c_start + c];
+                    if (he.is_exl3) {
+                        auto do_exl3_blob = [&](const uint8_t * blob) {
+                            const auto * hdr = reinterpret_cast<const Exl3ExpertHeader *>(blob);
+                            const uint16_t * g_suh = reinterpret_cast<const uint16_t *>(blob + hdr->off_g_suh);
+                            std::memcpy(cp.exl3_g_svh.data() + static_cast<size_t>(c) * MI, blob + hdr->off_g_svh, static_cast<size_t>(MI) * 2);
+                            std::memcpy(cp.exl3_u_svh.data() + static_cast<size_t>(c) * MI, blob + hdr->off_u_svh, static_cast<size_t>(MI) * 2);
+                            std::memcpy(cp.exl3_d_suh.data() + static_cast<size_t>(c) * MI, blob + hdr->off_d_suh, static_cast<size_t>(MI) * 2);
+                            std::memcpy(cp.exl3_d_svh.data() + static_cast<size_t>(c) * H,  blob + hdr->off_d_svh, static_cast<size_t>(H) * 2);
+                            for (int t = 0; t < cp.cnts[c]; ++t) {
+                                exl3_pre_had128_f32(x_in + static_cast<size_t>(exp_toks[e][t]) * H, g_suh,
+                                                    cp.xr_packed.data() + static_cast<size_t>(cp.c_toff[c] + t) * H, H);
                             }
-                            continue;
-                        }
-                        for (int t = 0; t < cp.cnts[c]; ++t) {
-                            std::memcpy(cp.xr_packed.data() + static_cast<size_t>(c_toff[c] + t) * H,
-                                        xr_all_p + static_cast<size_t>(exp_toks[e][t]) * H, static_cast<size_t>(H) * 4);
-                        }
-                        auto xform = [&](const uint32_t * gc, const uint16_t * gs, FmtId gf,
-                                         const uint32_t * dc, const uint16_t * ds, FmtId df) {
-                            if (gf == FMT_RTR2 && luts.rtr2_q4.ready)
-                                rtr2_to_htp_q4_0_ultra(gc, gs, luts.rtr2_q4, 2 * MI, H, static_cast<uint8_t *>(htp.pp_gu[slot][c]->data));
-                            else if (gf == FMT_RTR3 && luts.rtr3_q4.ready)
-                                rtr3_to_htp_q4_0_ultra(gc, gs, luts.rtr3_q4, 2 * MI, H, static_cast<uint8_t *>(htp.pp_gu[slot][c]->data));
-                            else if (gf == FMT_RTR4 && luts.rtr4_q4.ready)
-                                rtr4_to_htp_q4_0_ultra(gc, gs, luts.rtr4_q4, 2 * MI, H, static_cast<uint8_t *>(htp.pp_gu[slot][c]->data));
-                            else
-                                rtr_to_htp_q4_0_tiled(gc, gs, luts.lut[gf].data(), 2 * MI, H, fmt_bits(gf), static_cast<uint8_t *>(htp.pp_gu[slot][c]->data));
-                            if (df == FMT_RTR2 && luts.rtr2_q4.ready)
-                                rtr2_to_htp_q4_0_ultra(dc, ds, luts.rtr2_q4, H, MI, static_cast<uint8_t *>(htp.pp_dn[slot][c]->data));
-                            else if (df == FMT_RTR3 && luts.rtr3_q4.ready)
-                                rtr3_to_htp_q4_0_ultra(dc, ds, luts.rtr3_q4, H, MI, static_cast<uint8_t *>(htp.pp_dn[slot][c]->data));
-                            else if (df == FMT_RTR4 && luts.rtr4_q4.ready)
-                                rtr4_to_htp_q4_0_ultra(dc, ds, luts.rtr4_q4, H, MI, static_cast<uint8_t *>(htp.pp_dn[slot][c]->data));
-                            else
-                                rtr_to_htp_q4_0_tiled(dc, ds, luts.lut[df].data(), H, MI, fmt_bits(df), static_cast<uint8_t *>(htp.pp_dn[slot][c]->data));
+                            exl3_expert_what_to_htp_q4_tiled(blob,
+                                                             static_cast<uint8_t *>(htp.pp_gu[slot][c]->data),
+                                                             static_cast<uint8_t *>(htp.pp_dn[slot][c]->data), H, MI);
                         };
                         if (he.is_hot(e)) {
-                            FmtId gf = static_cast<FmtId>(he.gu_fmt[e]);
-                            FmtId df = static_cast<FmtId>(he.dn_fmt[e]);
-                            int gs = he.gu_hot_slot[e], ds = he.dn_hot_slot[e];
-                            const auto & gsl = he.gu_slab[gf];
-                            const auto & dsl = he.dn_slab[df];
-                            xform(gsl.codes.data() + static_cast<size_t>(gs) * gsl.codes_stride_u32,
-                                  gsl.scales.data() + static_cast<size_t>(gs) * gsl.scales_stride, gf,
-                                  dsl.codes.data() + static_cast<size_t>(ds) * dsl.codes_stride_u32,
-                                  dsl.scales.data() + static_cast<size_t>(ds) * dsl.scales_stride, df);
-                            unpack_signs_f32(gsl.s_out_bits.data() + static_cast<size_t>(gs) * gsl.sout_stride,
-                                             cp.gu_souts.data() + static_cast<size_t>(c) * 2 * MI, 2 * MI);
-                            unpack_signs_f32(dsl.s_in_bits.data() + static_cast<size_t>(ds) * dsl.sin_stride,
-                                             cp.dn_sins.data() + static_cast<size_t>(c) * MI, MI);
-                            unpack_signs_f32(dsl.s_out_bits.data() + static_cast<size_t>(ds) * dsl.sout_stride,
-                                             cp.dn_souts.data() + static_cast<size_t>(c) * H, H);
+                            do_exl3_blob(he.exl3_blob(e));
                         } else {
                             auto v = cold_store.acquire_expert(l, e);
-                            xform(v.gu_codes, v.gu_scales, v.gu_fmt, v.dn_codes, v.dn_scales, v.dn_fmt);
-                            unpack_signs_f32(v.gu_sout_bits, cp.gu_souts.data() + static_cast<size_t>(c) * 2 * MI, 2 * MI);
-                            unpack_signs_f32(v.dn_sin_bits,  cp.dn_sins.data()  + static_cast<size_t>(c) * MI, MI);
-                            unpack_signs_f32(v.dn_sout_bits, cp.dn_souts.data() + static_cast<size_t>(c) * H, H);
+                            do_exl3_blob(v.raw_blob);
                             cold_store.release_expert(v.slot_idx);
                         }
+                        return;
+                    }
+                    for (int t = 0; t < cp.cnts[c]; ++t) {
+                        std::memcpy(cp.xr_packed.data() + static_cast<size_t>(cp.c_toff[c] + t) * H,
+                                    xr_all_p + static_cast<size_t>(exp_toks[e][t]) * H, static_cast<size_t>(H) * 4);
+                    }
+                    auto xform = [&](const uint32_t * gc, const uint16_t * gs, FmtId gf,
+                                     const uint32_t * dc, const uint16_t * ds, FmtId df) {
+                        if (gf == FMT_RTR2 && luts.rtr2_q4.ready)
+                            rtr2_to_htp_q4_0_ultra(gc, gs, luts.rtr2_q4, 2 * MI, H, static_cast<uint8_t *>(htp.pp_gu[slot][c]->data));
+                        else if (gf == FMT_RTR3 && luts.rtr3_q4.ready)
+                            rtr3_to_htp_q4_0_ultra(gc, gs, luts.rtr3_q4, 2 * MI, H, static_cast<uint8_t *>(htp.pp_gu[slot][c]->data));
+                        else if (gf == FMT_RTR4 && luts.rtr4_q4.ready)
+                            rtr4_to_htp_q4_0_ultra(gc, gs, luts.rtr4_q4, 2 * MI, H, static_cast<uint8_t *>(htp.pp_gu[slot][c]->data));
+                        else
+                            rtr_to_htp_q4_0_tiled(gc, gs, luts.lut[gf].data(), 2 * MI, H, fmt_bits(gf), static_cast<uint8_t *>(htp.pp_gu[slot][c]->data));
+                        if (df == FMT_RTR2 && luts.rtr2_q4.ready)
+                            rtr2_to_htp_q4_0_ultra(dc, ds, luts.rtr2_q4, H, MI, static_cast<uint8_t *>(htp.pp_dn[slot][c]->data));
+                        else if (df == FMT_RTR3 && luts.rtr3_q4.ready)
+                            rtr3_to_htp_q4_0_ultra(dc, ds, luts.rtr3_q4, H, MI, static_cast<uint8_t *>(htp.pp_dn[slot][c]->data));
+                        else if (df == FMT_RTR4 && luts.rtr4_q4.ready)
+                            rtr4_to_htp_q4_0_ultra(dc, ds, luts.rtr4_q4, H, MI, static_cast<uint8_t *>(htp.pp_dn[slot][c]->data));
+                        else
+                            rtr_to_htp_q4_0_tiled(dc, ds, luts.lut[df].data(), H, MI, fmt_bits(df), static_cast<uint8_t *>(htp.pp_dn[slot][c]->data));
+                    };
+                    if (he.is_hot(e)) {
+                        FmtId gf = static_cast<FmtId>(he.gu_fmt[e]);
+                        FmtId df = static_cast<FmtId>(he.dn_fmt[e]);
+                        int gs = he.gu_hot_slot[e], ds = he.dn_hot_slot[e];
+                        const auto & gsl = he.gu_slab[gf];
+                        const auto & dsl = he.dn_slab[df];
+                        xform(gsl.codes.data() + static_cast<size_t>(gs) * gsl.codes_stride_u32,
+                              gsl.scales.data() + static_cast<size_t>(gs) * gsl.scales_stride, gf,
+                              dsl.codes.data() + static_cast<size_t>(ds) * dsl.codes_stride_u32,
+                              dsl.scales.data() + static_cast<size_t>(ds) * dsl.scales_stride, df);
+                        unpack_signs_f32(gsl.s_out_bits.data() + static_cast<size_t>(gs) * gsl.sout_stride,
+                                         cp.gu_souts.data() + static_cast<size_t>(c) * 2 * MI, 2 * MI);
+                        unpack_signs_f32(dsl.s_in_bits.data() + static_cast<size_t>(ds) * dsl.sin_stride,
+                                         cp.dn_sins.data() + static_cast<size_t>(c) * MI, MI);
+                        unpack_signs_f32(dsl.s_out_bits.data() + static_cast<size_t>(ds) * dsl.sout_stride,
+                                         cp.dn_souts.data() + static_cast<size_t>(c) * H, H);
+                    } else {
+                        auto v = cold_store.acquire_expert(l, e);
+                        xform(v.gu_codes, v.gu_scales, v.gu_fmt, v.dn_codes, v.dn_scales, v.dn_fmt);
+                        unpack_signs_f32(v.gu_sout_bits, cp.gu_souts.data() + static_cast<size_t>(c) * 2 * MI, 2 * MI);
+                        unpack_signs_f32(v.dn_sin_bits,  cp.dn_sins.data()  + static_cast<size_t>(c) * MI, MI);
+                        unpack_signs_f32(v.dn_sout_bits, cp.dn_souts.data() + static_cast<size_t>(c) * H, H);
+                        cold_store.release_expert(v.slot_idx);
+                    }
+                };
+
+                const int nw = std::max(1, pool_.n_threads());
+                pool_.parallel_steal(nw, 1, [&](int, int) {
+                    if (phase == 0) {
+                        // Overlap GU(ch): claim at most 1 ALREADY-READY expert per thread (zero UFS stall!)
+                        if (stop_flag && stop_flag->load(std::memory_order_acquire)) return;
+                        for (int c = 0; c < cp.nc; ++c) {
+                            if (cp.claimed[c].load(std::memory_order_relaxed)) continue;
+                            int e = htp_exps[cp.c_start + c];
+                            if (!he.is_hot(e) && !cold_store.is_cached_ready(l, e)) continue;
+                            if (cp.claimed[c].exchange(1, std::memory_order_acq_rel) == 0) {
+                                run_expert(c);
+                                return; // 1 wave (= <=6 experts) matches GU(ch) duration exactly!
+                            }
+                        }
+                        return;
+                    }
+                    // Phase 1 (DN) or -1 (Chunk 0): ready-first, then wait for remaining cold experts!
+                    for (;;) {
+                        int pick = -1;
+                        for (int c = 0; c < cp.nc; ++c) {
+                            if (cp.claimed[c].load(std::memory_order_relaxed)) continue;
+                            int e = htp_exps[cp.c_start + c];
+                            if (!he.is_hot(e) && !cold_store.is_cached_ready(l, e)) continue;
+                            if (cp.claimed[c].exchange(1, std::memory_order_acq_rel) == 0) { pick = c; break; }
+                        }
+                        if (pick < 0) {
+                            for (int c = 0; c < cp.nc; ++c) {
+                                if (cp.claimed[c].load(std::memory_order_relaxed)) continue;
+                                if (cp.claimed[c].exchange(1, std::memory_order_acq_rel) == 0) { pick = c; break; }
+                            }
+                        }
+                        if (pick < 0) break;
+                        run_expert(pick);
                     }
                 });
             };
@@ -3913,7 +3958,7 @@ public:
                 const int n_ch = (n_htp + CH - 1) / CH;
                 ChunkPrep cp_buf[2];
                 // Overlap Chunk 0 transcode with Resident NPU Super-Hot execution!
-                prep_chunk(0, 0, std::min(CH, n_htp), cp_buf[0]);
+                prep_chunk(0, 0, std::min(CH, n_htp), cp_buf[0], -1, nullptr);
                 finish_and_scatter_npu();
                 auto get_view = [&](int slot) -> LamqHtpEngine::PpChunkView {
                     const auto & cp = cp_buf[slot];
@@ -3923,10 +3968,10 @@ public:
                     }
                     return { cp.nc, cp.cnts, cp.xr_ptrs, cp.gso_ptrs, cp.dsi_ptrs, cp.dso_ptrs, cp.ti_ptrs, cp.tw_ptrs };
                 };
-                auto prep_next = [&](int ch_idx, int dst_slot) {
+                auto prep_next = [&](int ch_idx, int dst_slot, int phase, const std::atomic<bool> * stop_flag) {
                     int st = ch_idx * CH;
                     int nc_n = std::min(CH, n_htp - st);
-                    prep_chunk(dst_slot, st, nc_n, cp_buf[dst_slot]);
+                    prep_chunk(dst_slot, st, nc_n, cp_buf[dst_slot], phase, stop_flag);
                 };
                 htp.exec_pp_chunks_pipelined(pool_, n_ch, get_view, prep_next, y_out);
             } else {
