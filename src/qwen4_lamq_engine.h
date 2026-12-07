@@ -1055,6 +1055,7 @@ public:
     }
 
     void restore_checkpoint(const StateCheckpoint & ck) {
+        if (pos_ > ck.pos + 512) kv_cache_.release_from(ck.pos);
         pos_ = ck.pos;
         gdn_state_ = ck.gdn_state;
         gdn_conv_ = ck.gdn_conv;

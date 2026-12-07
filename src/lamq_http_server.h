@@ -73,6 +73,8 @@ private:
     std::vector<int32_t> cached_ids_;
     Qwen4LamqEngine::StateCheckpoint sys_ckpt_;
     bool has_sys_ckpt_ = false;
+    Qwen4LamqEngine::StateCheckpoint turn_ckpt_; // Rolling pre-assistant checkpoint (~61 MB constant, 0 extra KV RAM!)
+    bool has_turn_ckpt_ = false;
     qc::SuffixDrafterV5 suffix_;
     int req_counter_ = 0;
 
@@ -275,9 +277,10 @@ private:
         return "";
     }
 
-    // Build deterministic Qwen4 ChatML prompt (split into static system prefix + conversation suffix!)
+    // Build deterministic Qwen4 ChatML prompt (split into static system prefix + rolling turn prefix + gen suffix!)
     struct FormattedPrompt {
-        std::string sys_prefix; // `<|im_start|>system\n...<|im_end|>\n` (checkpointable!)
+        std::string sys_prefix;  // `<|im_start|>system\n...<|im_end|>\n` (cross-session checkpoint!)
+        std::string turn_prefix; // everything before trailing `<|im_start|>assistant\n<think>...` (rolling turn checkpoint!)
         std::string full_prompt;
         bool use_think = false;
         bool has_tools = false;
@@ -296,15 +299,15 @@ private:
         fp.use_think = use_think;
 
         const JVal * msgs = (req.has("messages") && req.at("messages").type == JVal::J_ARR) ? &req.at("messages") : nullptr;
-        int last_user_idx = -1;
+        int first_user_idx = -1;
         if (msgs) {
-            for (int i = static_cast<int>(msgs->arr.size()) - 1; i >= 0; --i) {
+            for (int i = 0; i < static_cast<int>(msgs->arr.size()); ++i) {
                 const auto & m = msgs->arr[i];
                 std::string role = m.has("role") ? m.at("role").as_str() : "";
-                if (role == "user") { last_user_idx = i; break; }
+                if (role == "user") { first_user_idx = i; break; }
             }
         }
-        const bool can_defer = (last_user_idx >= 0);
+        const bool can_defer = (first_user_idx >= 0);
 
         // 1. Deterministic Tools block (sorted by tool name -> never busts KV cache!)
         std::string tools_block;
@@ -435,7 +438,7 @@ private:
                     }
                     prompt += "<|im_start|>assistant\n" + body + "<|im_end|>\n";
                 } else {
-                    if (static_cast<int>(i) == last_user_idx && !deferred_sys.empty()) {
+                    if (static_cast<int>(i) == first_user_idx && !deferred_sys.empty()) {
                         text = deferred_sys + "\n\n" + text;
                     }
                     prompt += "<|im_start|>user\n" + text + "<|im_end|>\n";
@@ -443,6 +446,7 @@ private:
             }
         }
 
+        fp.turn_prefix = prompt;
         // Exact Qwen4 generation prefix!
         if (use_think) prompt += "<|im_start|>assistant\n<think>\n";
         else           prompt += "<|im_start|>assistant\n<think>\n\n</think>\n\n";
@@ -604,6 +608,7 @@ private:
 
         std::vector<int32_t> prompt_ids = tok_.encode(fp.full_prompt);
         std::vector<int32_t> sys_ids = fp.sys_prefix.empty() ? std::vector<int32_t>{} : tok_.encode(fp.sys_prefix);
+        std::vector<int32_t> turn_ids = fp.turn_prefix.empty() ? std::vector<int32_t>{} : tok_.encode(fp.turn_prefix);
         if (prompt_ids.empty()) prompt_ids = {785, 3974, 13876};
         res.prompt_tokens = static_cast<int>(prompt_ids.size());
 
@@ -614,24 +619,44 @@ private:
         }
         max_tokens = std::min(max_tokens, max_ctx - 4 - res.prompt_tokens);
 
-        // 1. Exact Prefix Reuse (Level 1: Full conversation forward hit; Level 2: System-Prompt Checkpoint!)
+        // 1. Exact Prefix Reuse:
+        //    Level 1A: Exact live forward hit (`cached_ids_`)
+        //    Level 1B: Rolling Pre-Assistant Turn Checkpoint (`turn_ckpt_`, ~61 MB GDN-only, reuses live append-only KV!)
+        //    Level 2 : Static System-Prompt Checkpoint (`sys_ckpt_`, cross-session reuse!)
+        //    Level 3 : Cold Reset
         int cache_n = 0;
         bool exact_fwd = !cached_ids_.empty() &&
                          eng_.pos() == static_cast<int>(cached_ids_.size()) &&
                          prompt_ids.size() > cached_ids_.size() &&
                          std::equal(cached_ids_.begin(), cached_ids_.end(), prompt_ids.begin());
+        bool turn_hit = !exact_fwd && cfg_.enable_sys_ckpt && has_turn_ckpt_ &&
+                        !turn_ckpt_.tokens.empty() &&
+                        eng_.pos() >= turn_ckpt_.pos &&
+                        prompt_ids.size() > turn_ckpt_.tokens.size() &&
+                        std::equal(turn_ckpt_.tokens.begin(), turn_ckpt_.tokens.end(), prompt_ids.begin());
         if (exact_fwd) {
             cache_n = static_cast<int>(cached_ids_.size());
+        } else if (turn_hit) {
+            eng_.restore_checkpoint(turn_ckpt_);
+            cached_ids_ = turn_ckpt_.tokens;
+            cache_n = turn_ckpt_.pos;
+            if (df2_ && df2_->loaded()) df2_->truncate(cache_n);
         } else if (cfg_.enable_sys_ckpt && has_sys_ckpt_ && !sys_ids.empty() &&
                    sys_ckpt_.tokens == sys_ids &&
                    prompt_ids.size() > sys_ids.size() &&
                    std::equal(sys_ids.begin(), sys_ids.end(), prompt_ids.begin())) {
             eng_.restore_checkpoint(sys_ckpt_);
+            has_turn_ckpt_ = false;
+            turn_ckpt_ = Qwen4LamqEngine::StateCheckpoint{};
             cached_ids_ = sys_ids;
             cache_n = static_cast<int>(sys_ids.size());
             if (df2_ && df2_->loaded()) df2_->truncate(cache_n);
         } else {
             eng_.reset_state();
+            has_turn_ckpt_ = false;
+            turn_ckpt_ = Qwen4LamqEngine::StateCheckpoint{};
+            has_sys_ckpt_ = false;
+            sys_ckpt_ = Qwen4LamqEngine::StateCheckpoint{};
             cached_ids_.clear();
             suffix_.reset();
             if (df2_ && df2_->loaded()) {
@@ -644,7 +669,7 @@ private:
 
         auto tp0 = Clock::now();
         // If we don't have a checkpoint for this static system prefix yet (and system prefix >= 64 tok),
-        // prefill sys_ids first, save the 63 MB checkpoint, then prefill the remaining user prompt!
+        // prefill sys_ids first, save the 61 MB checkpoint, then prefill the remaining user prompt!
         const bool want_new_ckpt = cfg_.enable_sys_ckpt &&
                                    cache_n == 0 &&
                                    sys_ids.size() >= 64 &&
@@ -663,6 +688,30 @@ private:
             has_sys_ckpt_ = true;
             cached_ids_ = sys_ids;
             cache_n = S;
+        }
+
+        // Rolling Pre-Assistant Turn Checkpoint:
+        // Prefill up to right BEFORE `<|im_start|>assistant\n<think>...` and snapshot ~61 MB GDN state!
+        // Next turn (tool response or user follow-up) reuses 100% of conversation history up to here even
+        // when assistant `<think>` / `<tool_call>` formatting differs on replay!
+        const bool want_turn_ckpt = cfg_.enable_sys_ckpt &&
+                                    turn_ids.size() > static_cast<size_t>(cache_n) &&
+                                    turn_ids.size() < prompt_ids.size() &&
+                                    std::equal(turn_ids.begin(), turn_ids.end(), prompt_ids.begin());
+        if (want_turn_ckpt) {
+            const int T = static_cast<int>(turn_ids.size());
+            const int dT = T - cache_n;
+            eng_.step_batch(prompt_ids.data() + cache_n, dT, /*logits_from=*/dT); // skip LM head!
+            if (df2_ && df2_->loaded()) {
+                if (cfg_.enable_dyn_vocab) df2_->add_dynamic_tokens(prompt_ids.data() + cache_n, dT);
+                pool_.begin_active();
+                df2_->update_context(eng_.batch_taps().data(), dT, cache_n);
+                pool_.end_active();
+            }
+            eng_.save_checkpoint(turn_ckpt_, turn_ids);
+            has_turn_ckpt_ = true;
+            cached_ids_.insert(cached_ids_.end(), prompt_ids.begin() + cache_n, prompt_ids.begin() + T);
+            cache_n = T;
         }
 
         const int rem_p = res.prompt_tokens - cache_n;
@@ -1172,6 +1221,8 @@ public:
             double t0 = now_s();
             sys_ckpt_ = Qwen4LamqEngine::StateCheckpoint{};
             has_sys_ckpt_ = false;
+            turn_ckpt_ = Qwen4LamqEngine::StateCheckpoint{};
+            has_turn_ckpt_ = false;
             cached_ids_.clear();
             cached_ids_.shrink_to_fit();
             suffix_.reset();
