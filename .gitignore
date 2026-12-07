@@ -3,6 +3,8 @@
 /mc5_hybrid
 /mc5_engine
 /gguf_to_mc5
+/qwen4_hybrid
+/qwen4_lamq
 /snapmoe
 *.o
 *.obj
@@ -20,6 +22,7 @@
 *.gguf
 *.ggml
 *.safetensors
+*.pack
 *.bin
 *.pt
 *.pth

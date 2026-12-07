@@ -1,17 +1,24 @@
 # Obtaining & Converting Models for SnapMoE (获取与转换可用模型)
 
-SnapMoE does **not** bundle model weights in this repository. Instead, you convert standard **MiniCPM5-15B-A2.5B GGUF** files into SnapMoE's **MC5 v2 (`.mc5`)** zero-sub-scale format using `gguf_to_mc5`.
+SnapMoE does **not** bundle model weights in this repository. It currently supports **three model tracks** across two MoE families:
+
+1. **MiniCPM5-15B-A2.5B** (`mc5_hybrid` / `mc5_engine`) — converted from standard GGUF into SnapMoE's **MC5 v2 (`.mc5`)** format via `gguf_to_mc5`.
+2. **Qwen4-35B-A3B LookAtMyQuant 3.5–10.6 GB** (`qwen4_lamq`) — ultra-low-RAM (`≤ 4 GB` or `6 GB` tier) Trellis + `O_DIRECT` 6.88 GB PLE format loaded directly from HuggingFace files.
+3. **Qwen4-35B-A3B Tarkh-Mobile 96E-Turbo GGUF** (`qwen4_hybrid`) — pruned 96-expert mobile GGUF loaded directly with OpenAI/Anthropic HTTP server support.
 
 ---
 
-## 1. Supported Model Architecture
+## 1. Supported Model Architectures
 
-Currently verified end-to-end on:
-- **MiniCPM5-15B-A2.5B** (`28` layers: `1` dense + `27` MoE layers, `d=2048`, `32` Q heads / `2` KV heads [GQA 16:1], `head_dim=128`, gated attention, `160` experts / `top-16` active + `1` shared expert, vocab `130,560`, RoPE `theta = 5,000,000`, native **128K** context).
+| Model Track | Architecture | Engine Binary | Format |
+| :--- | :--- | :--- | :--- |
+| **MiniCPM5-15B-A2.5B** | 28L (`1` dense + `27` MoE), `d=2048`, `32` Q / `2` KV heads (GQA 16:1), `head_dim=128`, gated attention, `160` experts / `top-16` + `1` shared, vocab `130,560`, native **128K** context | `mc5_hybrid` / `mc5_engine` | `.mc5` (MC5 v2) |
+| **Qwen4-35B-A3B (LookAtMyQuant 3.5–10.6 GB)** | 40L Hybrid MoE (`30` Gated DeltaNet + `10` Full Attention with Native QSA Sparse Indexer + Layer-1 `160M`-row N-gram PLE), `d=2048`, `HC=4`, `256` experts / `top-8` + `1` shared, vocab `248,320`, `q8q4`/`q4` lazy KV (**64K–128K**) | `qwen4_lamq` | LAMQ SafeTensors + `.bin` (`O_DIRECT`) |
+| **Qwen4-35B-A3B (Tarkh-Mobile 96E-Turbo)** | 40L Hybrid MoE pruned to `96` experts (`4.74 GiB` active + `5.36 GiB` Flash PLE) | `qwen4_hybrid` | GGUF + optional `.pack` |
 
 ---
 
-## 2. Obtaining the Upstream GGUF
+## 2. MiniCPM5-15B-A2.5B: Obtaining GGUF & Converting to `.mc5`
 
 `gguf_to_mc5` reads standard GGUF v3 files containing **`F32`**, **`F16`**, **`Q4_K`**, or **`Q6_K`** tensors (e.g., `F16`, `Q6_K`, or `Q4_K_M` GGUF).
 
@@ -97,3 +104,36 @@ All presets keep `token_embd` as demand-paged `Q8_ROW` (~0–5 MB RSS), all dens
 - **4096-byte aligned sections**: Header → Serialized BPE Tokenizer → `Q8_ROW` Embeddings → Dense + `lm_head` → Per-Layer 4096-aligned MoE Experts.
 - **Zero-sub-scale 32-row strips**: A single weight layout serves **Hexagon HTP0 direct NEON tile-repack**, **ARMv9 SME2 `SMOPA`**, **ARMv8.6 I8MM `SMMLA`**, **NEON `SDOT`**, and **Adreno OpenCL DP4A** without storing multiple copies.
 - **QuaRot RHT (`W' = H·D·W`)**: Compresses MiniCPM5's raw 9–10σ weight outliers down to ~4.5σ, enabling clean 2/3/4-bit per-row quantization without sub-block scales.
+
+---
+
+## 6. Qwen4-35B-A3B Models (`qwen4_lamq` & `qwen4_hybrid`)
+
+No `.mc5` conversion is needed for Qwen4-35B-A3B; download the upstream checkpoints directly from HuggingFace (set `export HF_ENDPOINT=https://hf-mirror.com` in Mainland China):
+
+### A. LookAtMyQuant 3.5–10.6 GB (`qwen4_lamq`, fits in ≤ 4 GB RAM)
+
+| Component | HuggingFace Repository | Required? | Size | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| **Main Weights** | [`shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB`](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB) | Required | ~10.6 GB | Dense steering, hot/cold Trellis experts, `ple_ngram.bin` (6.88 GB read via `O_DIRECT` with 0 MB mmap) |
+| **Tokenizer GGUF** | [`RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF`](https://huggingface.co/RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF) (`Qwen4-35B-A3B-Tarkh-Mobile-96E-Turbo-Q4Core-Q2-PV.gguf`) | Required | 10.1 GiB | BPE tokenizer (`--tok-gguf`) & DFlash2 draft head embeddings |
+| **DFlash2 4-bit Drafter** | [`RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF`](https://huggingface.co/RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF) (`qwen4-dflash2-q4.pack`) | Strongly Recommended | 212 MiB | 2–3× speculative decode speedup with `LamqDraftPolicy` + 2-Branch Tree + Dynamic Vocab |
+| **Eagle-3 4-bit Drafter** | [`shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-drafter`](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-drafter) | Optional | 51.9 MB | Ultra-compact alternative drafter (`--drafter`) |
+
+```bash
+mkdir -p models/qwen4-lamq-3.5gb models/qwen4
+
+hf download shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB \
+    --local-dir ./models/qwen4-lamq-3.5gb
+
+hf download RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF \
+    Qwen4-35B-A3B-Tarkh-Mobile-96E-Turbo-Q4Core-Q2-PV.gguf \
+    qwen4-dflash2-q4.pack \
+    --local-dir ./models/qwen4
+```
+
+> On first launch, `qwen4_lamq` builds a pre-decoded HTP0 Q4 dense + 400 NPU super-hot expert cache (`/data/local/tmp/npu-fast/lamq_dense_q4.bin`, ~2.24 GB on disk) so subsequent boots finish in **~2.5–3.8 seconds**.
+
+### B. Tarkh-Mobile 96E-Turbo GGUF (`qwen4_hybrid`)
+
+Uses `Qwen4-35B-A3B-Tarkh-Mobile-96E-Turbo-Q4Core-Q2-PV.gguf` and optional `qwen4-dflash2-q4.pack` from [`RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF`](https://huggingface.co/RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF). Supports OpenAI & Anthropic HTTP/SSE serving with shared Claude Code dynamic-parameter normalization (`src/claude_prompt_norm.h`).

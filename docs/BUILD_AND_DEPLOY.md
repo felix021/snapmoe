@@ -55,6 +55,24 @@ make hybrid \
 make push-hybrid ADB="adb -s <device-serial>" DEV_DIR=/data/local/tmp/snapmoe
 ```
 
+### Cross-Compile Qwen4-35B-A3B Engines (`qwen4_lamq` & `qwen4_hybrid`)
+
+Both Qwen4 binaries additionally reuse utility headers (`gguf.hpp`, `bpe.hpp`, `pool.hpp`, `kernels.hpp`, `speculate.hpp`) from upstream [Tarkh `quanta_core`](https://github.com/RubenTorney/tarkh) (note: SnapMoE's enhanced `src/qwen4_dflash2.hpp` with Dynamic Vocab + 2-Branch Tree takes precedence via `-Isrc`):
+
+```bash
+git clone --depth 1 https://github.com/RubenTorney/tarkh.git third_party/tarkh
+
+make qwen4_lamq qwen4_hybrid \
+    NDK_LLVM=/opt/android-sdk/ndk/28.0.13004108/toolchains/llvm/prebuilt/linux-x86_64 \
+    GGML_INC=/path/to/ggml/include \
+    GGML_LIB=/path/to/ggml-hexagon/lib \
+    QWEN4_INC=third_party/tarkh/quanta_core
+
+# Push atomically to Android
+make push-lamq  ADB="adb -s <device-serial>" DEV_DIR=/data/local/tmp/snapmoe
+make push-qwen4 ADB="adb -s <device-serial>" DEV_DIR=/data/local/tmp/snapmoe
+```
+
 ### Foreground Launch
 ```bash
 ADB="adb -s <device-serial>" \

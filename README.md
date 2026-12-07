@@ -2,46 +2,49 @@
 
 [English](README.md) | [中文](README_CN.md)
 
-> **NPU-first minimal MoE inference engine for Snapdragon phones — up to 875 tok/s prefill, 128K lazy quantized KV (`Q8_0/Q4_0`), 95–99% multi-turn KV prefix reuse, 0% prime-core CPU, OpenAI & Anthropic API verified with Pi Agent & Claude Code.**
+> **NPU-first minimal MoE inference engine for Snapdragon phones — supporting MiniCPM5-15B-A2.5B (up to 875 tok/s prefill, 128K lazy KV, live Pi Agent & Claude Code API) and Qwen4-35B-A3B (fits 35B MoE in ≤ 4 GB RAM with 214 tok/s prefill & 15.6–25.6 tok/s speculative decode).**
 
-SnapMoE is a lightweight, standalone C++17 inference engine built for running sparse Mixture-of-Experts LLMs (currently **MiniCPM5-15B-A2.5B**, 28L / 160 experts / top-16) directly on flagship Snapdragon Android phones (tested on **OnePlus 15 / SM8850**: Oryon Gen 3 CPU + Hexagon v81 HMX NPU + Adreno 840 GPU).
+SnapMoE is a lightweight, standalone C++17/C++20 inference engine built for running sparse Mixture-of-Experts LLMs directly on flagship Snapdragon Android phones (tested on **OnePlus 15 / SM8850**: Oryon Gen 3 CPU + Hexagon v81 HMX NPU + Adreno 840 GPU).
 
 > **Real-World Usability & Thermal Reality**
-> With **`Q4_ROW + RHT`** weights (`cos=0.9941`), **`Q8_0` KV cache**, and **static-first prompt normalization + dynamic KV slot pooling (`95.7%–99.0%` prefix reuse)**, SnapMoE **genuinely runs end-to-end coding agent sessions (Pi Agent / OpenAI & Anthropic API)** on a Snapdragon phone — coherent answers, reliable tool calling, zero repetition loops, and `2.7s` auto-reload from zero-power standby (`~5–40 MB` RAM, `0 MB` DSP).
+> With **`Q4_ROW + RHT`** weights (`cos=0.9941`), **`Q8_0` KV cache**, and **static-first prompt normalization (`src/claude_prompt_norm.h`) + dynamic KV slot pooling (`95.7%–99.0%` prefix reuse)**, SnapMoE **genuinely runs end-to-end coding agent sessions (Pi Agent / OpenAI & Anthropic API)** on a Snapdragon phone — coherent answers, reliable tool calling, zero repetition loops, and `2.7s` auto-reload from zero-power standby (`~5–40 MB` RAM, `0 MB` DSP).
 > - **What works well**: Real multi-turn **Pi Coding Agent** sessions, offline Q&A, quick code generation/edits, tool-calling demos, and burst on-demand usage with zero idle drain (`--idle-unload 180`).
 > - **Thermal caveat on passively cooled phones**: Even with high KV prefix reuse, a smartphone's passive cooling budget (`~4–5W` sustained) is still far below peak NPU + LPDDR5X inference draw (`~10–14W`). Short-to-medium sessions work smoothly, but running long back-to-back agentic loops (especially `26K+` Claude Code sessions) on a bare daily-driver phone without active cooling (e.g., a semiconductor cooler) will still heat up the device and trigger Android thermal throttling / overheating protection. Treat it as a **working mobile/offline assistant and NPU engineering reference**, not an all-day bare-phone workstation replacement.
 
 ---
 
+## Supported Models
+
+| Model | Architecture | Engine Binary | Format | Physical RAM (`VmRSS + DSP`) | Max Context | Best For |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **[MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF)** | 28L (1 Dense + 27 MoE), 160E / top-16 + 1 shared, GQA 16:1 | `mc5_hybrid` (NPU+CPU)<br>`mc5_engine` (Pure CPU) | MC5 v2 (`.mc5`) converted from GGUF | `3.7–7.6 GB` (configurable via `--ram-mb`) | **128K** (`q8`/`q8q4`/`q4` lazy KV) | **Daily-driver OpenAI/Anthropic HTTP server**, Pi Agent, Claude Code, zero-power standby |
+| **[Qwen4-35B-A3B LookAtMyQuant 3.5–10.6 GB](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB)** | 40L Hybrid MoE (30 Gated DeltaNet + 10 Full-Attn w/ Native QSA Sparse Indexer + 160M-row PLE), 256E / top-8 | `qwen4_lamq` (NPU+CPU+O_DIRECT) | LAMQ SafeTensors + O_DIRECT `ple_ngram.bin` + Cold Trellis | **≤ 4.0 GB** (`4,054–4,083 MB`, `Swap=0`) or **~5.4 GB** (6 GB fast tier) | **64K–128K** (`q8q4`/`q4` lazy KV + QSA 2,048 cap) | **Ultra-low-RAM 35B MoE** on 8–16 GB phones (`214 t/s` prefill, `15.6–25.6 t/s` spec decode) |
+| **[Qwen4-35B-A3B Tarkh-Mobile 96E-Turbo](https://huggingface.co/RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF)** | 40L Hybrid MoE pruned to 96E (`4.74 GiB` active + `5.36 GiB` Flash PLE) | `qwen4_hybrid` (NPU+CPU+HTTP) | Tarkh-Mobile GGUF + optional `qwen4-dflash2-q4.pack` | `~6–8 GB` | **32K–128K** | Direct GGUF Qwen4-35B-A3B with OpenAI/Anthropic HTTP server (`claude_prompt_norm.h`) |
+
+> **64K / 128K Context Memory Note (`qwen4_lamq`)**: Both KV cache (`q8q4 = 8.125 KB/tok`, `q4 = 5.625 KB/tok`) and QSA pooled cache (`~0.35 KB/tok`) use lazy `mmap` (**0 MB startup overhead**), and 30/40 GDN layers use constant `O(1)` state. However, filling 64K / 128K tokens consumes `542 MB / 1,084 MB` (`q8q4`) or `382 MB / 764 MB` (`q4`) of physical RAM — so **≤ 4 GB strict mode** comfortably fits up to **32K** (or **64K** with `--kv-type q4` + reduced cold cache), while **full 64K–128K** requires the **6 GB tier**.
+
+---
+
 ## Highlights
 
-- **Hexagon v81 HMX NPU-First Pipeline**:
-  - Permanent Dense + `F16` Router + exact `Q4_0` QuaRot RHT arena (`666.6 MB`) + double-buffered ping-pong MoE (`113.2 MB`) = **`779.9 MB / 3,180 MB` DSP vmem** (zero watchdog risk).
-  - **Mega-Fused 1-Graph Prefill Attention** (`RMSNorm+RHT → QKV+Gate → RoPE → F16 Cast → FlashAttn → Sigmoid → RHT_4096 → O`) for any prompt length `B ≥ 32`.
-  - **Cross-layer pipelined MoE** (`ggml_get_rows` on HTP0, overlapping previous chunk scatter and next chunk tile-repack behind HMX compute).
+- **Hexagon v81 HMX NPU-First Pipelines**:
+  - **MiniCPM5 (`mc5_hybrid`)**: Permanent Dense + `F16` Router + `Q4_0` QuaRot RHT (`666.6 MB`) + ping-pong MoE (`113.2 MB`) = **`779.9 MB / 3,180 MB` DSP vmem**; Mega-Fused 1-Graph Prefill Attention + cross-layer pipelined MoE.
+  - **Qwen4-35B-A3B (`qwen4_lamq`)**: `2,330 MB` HTP0 arena (40L Dense + 400 NPU Super-Hot experts + Hot-64K LM Head + ping-pong MoE), zero-RAM `O_DIRECT` 6.88 GB N-gram PLE (`3.13 MB` RAM), 3-tier `O_DIRECT` async cold-expert prefetcher with cross-layer lookahead router, plus **Basalt-inspired P0 Tiled `i8mm` FlashAttention + P1 Native QSA Sparse Indexer (2,048 cap) + P2 Key-Head-Shared GDN**.
+- **Advanced Speculative Decoding**:
+  - **MiniCPM5**: Adaptive N-gram (`--spec ngram -k 15`, up to **80.0 tok/s** CLI / **62.4 tok/s** HTTP SSE on code editing) and Self-Speculative pruning (`--spec self`).
+  - **Qwen4-35B-A3B (`qwen4_lamq`)**: Cost-aware online-calibrated **`LamqDraftPolicy`** (`src/lamq_spec_policy.h`) arbitrating across **Single-Chain DFlash2**, **2-Branch Tree DFlash2** (exact tree-aware PLE / GDN `S_root` / RoPE & attention masking / KV compaction), and **4-bucket Suffix Lookup**, plus **Prompt + History Dynamic Vocab Injection** for rare Chinese/code tokens (up to **25.57 tok/s**, **3.03×** over non-spec decode).
 - **Daily-Driver Friendly (手机日常无感常驻)**:
-  - All worker threads strictly pinned to mid-cores **`cpu0..5`** — **Prime cores `cpu6..7` stay 100% FREE** for Android UI and foreground apps.
-  - **`0.0%` Idle CPU & Zero-Power Standby (`--idle-unload 180`)**: `BurstGuard` enters `condvar` sleep immediately after each request; after 3 minutes of inactivity the daemon unloads weights and closes the Hexagon HTP0 `burst` session (`VmRSS ≈ 40 MB`, `VmSwap = 0 MB`, `DSP = 0 MB`) while keeping `/health`, `/models`, and `/v1/messages/count_tokens` instant (`< 5 ms`), transparently auto-reloading in ~4.5s on the next chat request.
-  - **Runaway Thermal Protection**: Exact periodic repetition-loop breaker (`1–128` token cycles) and instant SSE client-disconnect abort prevent runaway 8,192-token generations from overheating the phone.
-  - **`0%` GPU contention** (`--no-gpu` default keeps Adreno 840 idle at lowest clock; optional zero-dependency OpenCL backend included in `src/mc5_opencl.h`).
-- **128K Context on Mobile RAM (`Q8_0` / `Q8_0+Q4_0` / `Q4_0` Lazy `mmap` KV)**:
-  - `mmap(MAP_ANONYMOUS)` lazy allocation = **0 MB KV physical RAM at startup** even with `--ctx 131072`.
-  - Default **`q8`** (`14.88 KB/tok`, 1.88× smaller than FP16) keeps both `K` and `V` at full INT8 precision — essential for MiniCPM5's 2-KV-head (16:1 GQA) attention; optional **`q8q4`** (`11.38 KB/tok`) and **`q4`** (`7.88 KB/tok`).
-  - Automatically offloads `B=1` decode attention to HTP0 FlashAttention for `ctx ≥ 1024` (**8× faster** attention at 16.8K context).
-  - Reclaims freed tail pages immediately on session reset via `madvise(MADV_DONTNEED)`.
-- **Adaptive Speculative Decoding**:
-  - Built-in adaptive N-gram (`--spec ngram --draft-k 15`, up to **80.0 tok/s** CLI / **62.4 tok/s** live HTTP SSE on code editing) and Self-Speculative layer/expert pruning (`--spec self`).
-- **Drop-In OpenAI & Anthropic HTTP/SSE Server**:
-  - Zero-dependency HTTP/1.1 + SSE server supporting `/v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/models`, `/health`, native XML→JSON `tool_use` / `tool_result`.
-  - **Dynamic On-Demand KV Slot Pool (`--kv-slots 4`, `--kv-max-mb 1536`) + Static-First Prompt Normalization**: Strips rotating `x-anthropic-billing-header` (`cch=`) hashes, deterministically sorts `<tools>` first, defers volatile uncached system reminders to the latest user turn, and isolates auxiliary short requests (e.g., title/safety checks) into on-demand lazy slots — lifting multi-turn KV prefix reuse from `0.1%` to **`95.7%`** under Claude Code / Pi Agent workloads with automatic LRU eviction under the configured total MB cap.
-- **Standalone Pure-CPU Reference Engine Included**:
+  - Mid-core pinning (`cpu0..5`, keeping Prime cores `cpu6..7` 100% free), **`0.0%` idle CPU & zero-power standby (`--idle-unload 180`)**, runaway repetition-loop breaker, SSE client-disconnect abort, and `0%` GPU contention (`--no-gpu` default).
+- **Drop-In OpenAI & Anthropic HTTP/SSE Server + Shared Claude Code Normalizer**:
+  - Zero-dependency HTTP/1.1 + SSE servers (`src/mc5_server.h` for MiniCPM5, `src/qwen4_http_server.hpp` for `qwen4_hybrid`) sharing **[`src/claude_prompt_norm.h`](src/claude_prompt_norm.h)**: strips rotating `x-anthropic-billing-header` (`cch=`) hashes, respects Anthropic `cache_control` static/dynamic splits, defers volatile timestamps/`<system-reminder>` lines to the latest user turn, and isolates short auxiliary requests into lazy KV slots (**95.7%–99.0% KV prefix reuse**).
+- **Standalone Pure-CPU Reference Engine**:
   - `src/mc5_engine.cpp` (~380 KB single binary) runs on ARMv9 SME2 + I8MM + NEON without Hexagon NPU libraries.
 
 ---
 
 ## Real-Hardware Benchmarks (OnePlus 15 / SM8850)
 
-All `mc5_hybrid` results measured on real hardware with **Prime cores `cpu6..7` 100% free**, DSP `779.9 MB`, and `0` major faults in steady state:
+### 1. MiniCPM5-15B-A2.5B (`mc5_hybrid`, Prime Cores `cpu6..7` 100% Free, DSP `779.9 MB`)
 
 | Workload | Model / Config | Measured Speed | Memory (`VmRSS`) | Notes |
 | :--- | :--- | :--- | :--- | :--- |
@@ -55,48 +58,72 @@ All `mc5_hybrid` results measured on real hardware with **Prime cores `cpu6..7` 
 | **16.8K Needle-in-a-Haystack (`ctx=128K`)** | `q25`, `--kv-type q8q4` | **374.9 / 9.96 tok/s** | 2.78→3.52 GB | **100% exact recall** (`ORION-8492-DELTA`) |
 | **Idle Persistent Daemon (`ctx=128K`)** | `q4`, `--idle-unload 180` | **0.0% CPU / 0% GPU** | **5–40 MB** (0 MB DSP) | `cpus=0-5`, `2.69 s` auto-reload on next chat |
 
-See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete breakdown and telemetry.
+### 2. Qwen4-35B-A3B LookAtMyQuant (`qwen4_lamq`, Cold Page Cache, `KV=q8q4`, DSP `2,330 MB`)
+
+| Workload | RAM Tier (`--cold-cache-mb`) | Measured Speed | Acceptance / Step | Total Physical (`VmRSS + DSP`) | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **1K Prefill (`1,024 tok`)** | **Strict 4 GB** (`384–416 MB`) | **214.25 tok/s** | — | **`4,054 MB`** (`Swap=0`) | +43.6% vs pre-P0/P1/P2 baseline (`149.2 tok/s`) |
+| **Math Decode (`--chat`, 256 tok)** | **Strict 4 GB** (`384 MB`) | **15.57 tok/s** | `71.4%` (`4.65 tok/step`) | **`4,083 MB`** (`Swap=0`) | Strictly `≤ 4,096 MB`, DFlash2 Policy + Tree + DynVocab |
+| **4K Prefill (`4,096 tok`)** | 6 GB (`1792 MB`) | **166.0 tok/s** cold / **149–151** warm | — | `~5.3 GB` (`Swap=0`) | +41.0% vs baseline (`117.7 tok/s`), 4.5K NIAH exact recall |
+| **8K Prefill (`8,192 tok`, QSA)** | 6 GB (`1792 MB`) | **135.44 tok/s** | — | `~5.4 GB` (`Swap=0`) | Native Qwen4 QSA Sparse Attention (2,048 cap) |
+| **Python Code Decode (`quicksort`)** | 6 GB (`1792 MB`) | **25.57 tok/s** | `76.4%` (`5.79 tok/step`) | `5,378 MB` (`Swap=0`) | **+37.5%** vs static `0.50` (`18.59 t/s`), **3.03×** vs AR (`8.45 t/s`) |
+| **Chinese Tech Q&A (`stock` router)** | 6 GB (`1792 MB`) | **10.46 tok/s** | `58.6%` (`2.97 tok/step`) | `5,389 MB` (`Swap=0`) | **+36.9%** vs static `0.50` (`7.64 t/s`), `dyn_vocab=35`, `tree=7 (b_wins=1)` |
+
+See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete breakdown, A/B ablations, and telemetry.
 
 ---
 
-## How to Get Compatible Models (获取可用模型文件)
+## How to Get Compatible Models
 
-> **Model weights are NOT stored in this repository.** SnapMoE uses the zero-sub-scale **MC5 v2 (`.mc5`)** binary format with **QuaRot Randomized Hadamard Rotation (RHT)**, converted directly from standard **MiniCPM5-15B-A2.5B GGUF** files via the included `gguf_to_mc5` converter.
+> **Model weights are NOT stored in this repository.** Follow the instructions below for the model you want to run.
 
-### Step 1: Download MiniCPM5-15B-A2.5B Source Weights (GGUF)
+### Option 1: MiniCPM5-15B-A2.5B (for `mc5_hybrid` / `mc5_engine`)
 
-Obtain an upstream **MiniCPM5-15B-A2.5B** GGUF containing `F16`, `F32`, `Q6_K`, or `Q4_K` (`Q4_K_M`) tensors:
-
-- **Option A — Direct GGUF Download (Fastest)**:
-  Download a `Q4_K_M` (~9.5 GB) or `Q6_K` / `F16` GGUF of `MiniCPM5-15B-A2.5B` from OpenBMB or community mirrors on HuggingFace / ModelScope:
-  ```bash
-  # Example using huggingface-cli (replace repo/filename with the latest OpenBMB release)
-  hf download openbmb/MiniCPM5-15B-A2.5B-GGUF MiniCPM5-15B-A2.5B-Q4_K_M.gguf --local-dir ./models
-  ```
-- **Option B — Convert from HuggingFace SafeTensors**:
-  Download the official SafeTensors checkpoint (`MiniCPM5-15B-A2.5B`) and convert it to `F16` GGUF using `llama.cpp`:
-  ```bash
-  python3 /path/to/llama.cpp/convert_hf_to_gguf.py ./MiniCPM5-15B-A2.5B \
-      --outfile ./models/minicpm5-15b-a2.5b-f16.gguf --outtype f16
-  ```
-
-### Step 2: Build the Converter and Pack into `.mc5`
+SnapMoE packs standard **MiniCPM5-15B-A2.5B GGUF** files (`F16`/`F32`/`Q6_K`/`Q4_K_M`) into its zero-sub-scale **MC5 v2 (`.mc5`)** format with QuaRot RHT via `gguf_to_mc5`:
 
 ```bash
+mkdir -p models
+
+# 1. Download upstream GGUF (HuggingFace or ModelScope)
+pip install -U huggingface_hub
+hf download openbmb/MiniCPM5-15B-A2.5B-GGUF MiniCPM5-15B-A2.5B-Q4_K_M.gguf --local-dir ./models
+# Or ModelScope (Mainland China):
+# modelscope download --model OpenBMB/MiniCPM5-15B-A2.5B-GGUF MiniCPM5-15B-A2.5B-Q4_K_M.gguf --local_dir ./models
+
+# 2. Build converter & pack into .mc5 (Recommended: q4 + RHT, ~7.4 GB, cos=0.9941)
 make converter
-
-# Recommended for real coding & agent quality (~7.4 GB): All Q4_ROW + RHT (cos=0.9941)
-# Avoids Q2_ROW expert repetition loops & hallucinations while decoding 40% faster than q3
 ./build/gguf_to_mc5 ./models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf ./models/minicpm5_v2_q4.mc5 --preset q4 --rht --threads 8
-
-# Smaller coherent preset (~5.7 GB): Q4 dense + Q3_ROW experts + RHT (cos=0.9797)
-./build/gguf_to_mc5 ./models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf ./models/minicpm5_v2_q3.mc5 --preset q3 --rht --threads 8
-
-# Peak-speed benchmark preset (~4.0 GB): Q4 dense + Q2 experts + RHT (may loop on coding prompts)
-./build/gguf_to_mc5 ./models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf ./models/minicpm5_v2_q2_rht.mc5 --preset q2 --rht --threads 8
 ```
 
-Available presets (`q4`, `q3`, `q25h`, `q25`, `q2`) and full conversion details are documented in [docs/MODELS.md](docs/MODELS.md).
+### Option 2: Qwen4-35B-A3B LookAtMyQuant 3.5–10.6 GB (for `qwen4_lamq`)
+
+Download the LookAtMyQuant 3.5–10.6 GB checkpoint, a Qwen4 tokenizer GGUF, and the optional DFlash2 (`212 MiB`, recommended) or Eagle-3 (`51.9 MB`) drafter:
+
+```bash
+mkdir -p models/qwen4-lamq-3.5gb models/qwen4
+
+# 1. Main LookAtMyQuant 3.5-10.6GB weights (ple_ngram.bin 6.88 GB + Trellis experts + steering)
+hf download shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB \
+    --local-dir ./models/qwen4-lamq-3.5gb
+
+# 2. Tokenizer GGUF + DFlash2 4-bit drafter (212 MiB, recommended for 2-3x decode speedup)
+hf download RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF \
+    Qwen4-35B-A3B-Tarkh-Mobile-96E-Turbo-Q4Core-Q2-PV.gguf \
+    qwen4-dflash2-q4.pack \
+    --local-dir ./models/qwen4
+
+# 3. (Optional) 51.9 MB 4-bit Eagle-3 drafter instead of DFlash2
+hf download shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-drafter \
+    --local-dir ./models/qwen4-lamq-drafter
+```
+
+> **China mirror tip**: Set `HF_ENDPOINT=https://hf-mirror.com` before running `hf download` for fast resumable downloads in Mainland China.
+
+### Option 3: Qwen4-35B-A3B Tarkh-Mobile 96E-Turbo GGUF (for `qwen4_hybrid`)
+
+Uses the same two files from `RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF` (`Qwen4-35B-A3B-Tarkh-Mobile-96E-Turbo-Q4Core-Q2-PV.gguf` + optional `qwen4-dflash2-q4.pack`) downloaded in Step 2 above — no extra conversion required.
+
+Full details, quantization presets, and directory layouts are in [docs/MODELS.md](docs/MODELS.md).
 
 ---
 
@@ -104,23 +131,30 @@ Available presets (`q4`, `q3`, `q25h`, `q25`, `q2`) and full conversion details 
 
 ### 1. Build
 ```bash
-# Host GGUF->MC5 converter (works on any Linux x86_64/ARM64 machine)
+# Host GGUF->MC5 converter (any Linux x86_64/ARM64 machine)
 make converter
 
-# Pure-CPU ARMv9 SME2+I8MM engine (runs directly on Linux ARMv9 / chroot)
+# Pure-CPU ARMv9 SME2+I8MM engine for MiniCPM5
 make cpu
 
-# Android Hexagon v81 NPU-First hybrid engine (requires Android NDK + ggml Hexagon SDK)
+# Android Hexagon v81 NPU-First MiniCPM5 engine
 make hybrid \
     NDK_LLVM=/path/to/android-ndk/toolchains/llvm/prebuilt/linux-x86_64 \
     GGML_INC=/path/to/ggml/include \
     GGML_LIB=/path/to/ggml-hexagon/lib
+
+# Android Hexagon v81 Qwen4-35B-A3B engines (also needs Tarkh quanta_core headers)
+git clone --depth 1 https://github.com/RubenTorney/tarkh.git third_party/tarkh
+make qwen4_lamq qwen4_hybrid \
+    NDK_LLVM=/path/to/android-ndk/toolchains/llvm/prebuilt/linux-x86_64 \
+    GGML_INC=/path/to/ggml/include \
+    GGML_LIB=/path/to/ggml-hexagon/lib \
+    QWEN4_INC=third_party/tarkh/quanta_core
 ```
 Full toolchain & Hexagon `.so` setup instructions are in [docs/BUILD_AND_DEPLOY.md](docs/BUILD_AND_DEPLOY.md).
 
-### 2. Run NPU-First Server & Connect Claude Code / Pi Agent
+### 2. Run MiniCPM5 HTTP Server & Connect Claude Code / Pi Agent
 ```bash
-# Launch foreground HTTP server on 127.0.0.1:18080 (128K lazy q8 KV, N-gram spec-decode)
 MODEL_PATH=/data/local/tmp/snapmoe/models/minicpm5_v2_q4.mc5 ./scripts/serve_hybrid.sh
 
 # Connect Claude Code (Anthropic Messages API)
@@ -133,7 +167,22 @@ export OPENAI_BASE_URL=http://127.0.0.1:18080/v1
 export OPENAI_API_KEY=local-snapmoe
 ```
 
-### 3. Optional: Persistent Android Boot Daemon (Magisk `service.d`)
+### 3. Run Qwen4-35B-A3B LAMQ (`qwen4_lamq`) in Strict 4 GB or 6 GB Mode
+```bash
+# Strict <= 4 GB mode (--cold-cache-mb 384, TotalPhys <= 4,083 MB, Swap=0)
+LD_LIBRARY_PATH=./lib ADSP_LIBRARY_PATH=./lib ./bin/qwen4_lamq \
+    --dir ./models/qwen4-lamq-3.5gb \
+    --tok-gguf ./models/qwen4/Qwen4-35B-A3B-Tarkh-Mobile-96E-Turbo-Q4Core-Q2-PV.gguf \
+    --dflash2 ./models/qwen4/qwen4-dflash2-q4.pack \
+    --htp-lib ./lib --router-mode fast --kv-type q8q4 \
+    --cold-cache-mb 384 --threads 6 --chat -n 256 \
+    -p "Solve step by step: A train leaves station A at 8:00 AM at 60 km/h..."
+
+# 6 GB fast mode (--cold-cache-mb 1792, up to 25.6 tok/s on code)
+# Replace --cold-cache-mb 384 with --cold-cache-mb 1792
+```
+
+### 4. Optional: Persistent Android Boot Daemon (Magisk `service.d`)
 Copy `scripts/android/mc5_service.sh`, `scripts/android/mc5_supervisor.sh`, and `scripts/android/config.env.example` to `/data/adb/mc5/` and `/data/adb/service.d/` (see [docs/BUILD_AND_DEPLOY.md](docs/BUILD_AND_DEPLOY.md)), then manage with:
 ```bash
 ./scripts/mc5ctl.sh status   # Check PID, VmRSS, CPU affinity (0-5), and /health
@@ -146,10 +195,10 @@ Copy `scripts/android/mc5_service.sh`, `scripts/android/mc5_supervisor.sh`, and 
 
 ## Documentation
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — NPU-first hybrid architecture, HTP0 graph fusion, 128K lazy `q8` KV & dynamic slot pool, and daily-driver scheduling
-- [docs/MODELS.md](docs/MODELS.md) — How to obtain MiniCPM5-15B-A2.5B GGUF weights, convert to `.mc5`, and choose quantization presets
-- [docs/BUILD_AND_DEPLOY.md](docs/BUILD_AND_DEPLOY.md) — Build instructions, Hexagon runtime setup, and Magisk persistent daemon deployment
-- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Reproducible real-device benchmarks & CPU/GPU/NPU/RAM/thermal telemetry
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — NPU-first hybrid architecture, HTP0 graph fusion, 128K lazy `q8`/`q8q4` KV & dynamic slot pool, and daily-driver scheduling
+- [docs/MODELS.md](docs/MODELS.md) — Complete list of supported models (MiniCPM5 & Qwen4-35B-A3B), download links, and `.mc5` conversion presets
+- [docs/BUILD_AND_DEPLOY.md](docs/BUILD_AND_DEPLOY.md) — Build instructions (`mc5_hybrid`, `qwen4_lamq`, `qwen4_hybrid`), Hexagon runtime setup, and Magisk daemon deployment
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Reproducible real-device benchmarks for MiniCPM5 & Qwen4-35B-A3B + thermal/memory telemetry
 - [AGENTS.md](AGENTS.md) — Architecture invariants and development rules for AI agents & contributors
 
 ---

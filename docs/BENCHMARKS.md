@@ -99,3 +99,32 @@ Hidden target `SECRET_DEPLOY_TOKEN = "ORION-8492-DELTA"` placed at ~30% depth in
 
 - **Prefix Reuse Upgrade**: Static-first prompt normalization + dynamic KV slot pooling lifted multi-turn KV prefix reuse from **`0.1%`** (`reuse=34 / 28,488` on raw Claude Code requests before normalization) to **`95.7%`** (Claude Code synthetic multi-turn with rotating `cch=`, shuffled tools, and interleaved title requests) and **`99.0%`** (`1730 / 1748` on live Pi Agent Turn 2).
 - **Thermal Reality on Passively Cooled Phones**: While SnapMoE now genuinely runs end-to-end coding agent sessions cleanly (verified live in Pi Agent), smartphone thermal physics still apply — sustained multi-turn NPU + LPDDR5X inference draws `~10–14W` against a bare phone's `~4–5W` passive dissipation limit. Short-to-medium sessions and intermittent offline use run smoothly (with `--idle-unload 180` dropping idle power to zero), whereas continuous heavy agent loops without an external cooler will still heat up the device and trigger thermal throttling / protection.
+
+---
+
+## 6. Qwen4-35B-A3B LookAtMyQuant 3.5–10.6 GB (`qwen4_lamq`, Cold Page Cache)
+
+All tests below ran on **OnePlus 15 (SM8850)** after `sync; echo 3 > /proc/sys/vm/drop_caches`, with `KV=q8q4` (`8.125 KB/tok`), `--threads 6`, `DSP = 2,330 MB`, and `Swap = 0 MB`:
+
+### Prefill Optimization Progression (P0 Tiled `i8mm` FlashAttn + P1 Native QSA + P2 Key-Head-Shared GDN)
+
+| Prompt Length | RAM Tier | Before (Baseline) | After (P0+P1+P2) | Gain | Physical Memory (`TotalPhys`) | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **1K (`1,024 tok`)** | **Strict 4 GB** (`cache=416M`) | `149.2 tok/s` | **`214.25 tok/s`** | **+43.6%** | **`4,054 MB`** (`Swap=0`) | Strictly `≤ 4,096 MB` |
+| **4K (`4,096 tok`)** | 6 GB (`cache=1792M`) | `117.7 tok/s` | **`166.0 tok/s`** cold / **`149–151`** warm | **+41.0%** | `~5.3 GB` (`Swap=0`) | 4.5K NIAH (`4,482 tok`) exact recall (`DELTA-9472-OMEGA`) |
+| **8K (`8,192 tok`)** | 6 GB (`cache=1792M`) | — | **`135.44 tok/s`** | — | `~5.4 GB` (`Swap=0`) | Native Qwen4 QSA Sparse Attention (`budget=2048`) |
+
+### Speculative Decoding A/B: Static `--draft-conf 0.50` vs `LamqDraftPolicy` + 2-Branch Tree + Dynamic Vocab
+
+| Workload | RAM Tier | Mode | Acceptance `acc` | `avg tok/step` | Decode Speed | Telemetry (`chain/tree/b_wins/lk/dyn`) | `TotalPhys` (`VmRSS + DSP`) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Python `quicksort`** (`fast`, 96 tok) | 6 GB | No Spec (`--spec-k 0`) | — | `1.00` | `8.45 tok/s` | — | `5,164 MB` (`Swap=0`) |
+| **Python `quicksort`** (`fast`, 192 tok) | 6 GB | Static `conf=0.50` | `56.1%` | `4.26` | `18.59 tok/s` | — | `5,389 MB` (`Swap=0`) |
+| **Python `quicksort`** (`fast`, 192 tok) | 6 GB | **New Full Suite** | **`76.4%`** (+20.3 pp) | **`5.79`** | **`25.57 tok/s`** (**+37.5%**) | `27 / 2 (0) / 0 / dyn=3` | `5,378 MB` (`Swap=0`) |
+| **Chinese Tech Q&A** (`stock`, 192 tok) | 6 GB | Static `conf=0.50` | `27.9%` | `1.91` | `7.64 tok/s` | — | `5,385 MB` (`Swap=0`) |
+| **Chinese Tech Q&A** (`stock`, 192 tok) | 6 GB | **New Full Suite** | **`58.6%`** (+30.7 pp) | **`2.97`** | **`10.46 tok/s`** (**+36.9%**) | `47 / 7 (1) / 10 / dyn=35` | `5,389 MB` (`Swap=0`) |
+| **Math `--chat`** (`fast`, 192 tok) | 4 GB (`416M`) | Static `conf=0.50` | `59.7%` | `4.15` | `14.44 tok/s` | — | `4,146 MB` (`Swap=0`) |
+| **Math `--chat`** (`fast`, 192 tok) | 4 GB (`416M`) | **New Full Suite** | **`65.3%`** (+5.6 pp) | **`4.30`** | **`14.52 tok/s`** | `39 / 4 (1) / 1 / dyn=5` | `4,105 MB` (`Swap=0`) |
+| **Math `--chat`** (`fast`, 256 tok) | **Strict 4 GB** (`384M`) | **New Full Suite** | **`71.4%`** | **`4.65`** | **`15.57 tok/s`** | `50 / 3 (0) / 1 / dyn=6` | **`4,083 MB`** (`Swap=0`, `≤ 4,096 MB`) |
+| **English Prose** (`fast`, 192 tok) | 6 GB | Static `conf=0.50` | `48.8%` | `2.65` | `10.68 tok/s` | — | `5,395 MB` (`Swap=0`) |
+| **English Prose** (`fast`, 192 tok) | 6 GB | **New Full Suite** | `37.1–42.8%` | `2.42–2.70` | `9.45–10.44 tok/s` | `64 / 12 (4) / 1 / dyn=13` (**33.3% B-win**) | `5,397 MB` (`Swap=0`) |

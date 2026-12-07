@@ -33,6 +33,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include "claude_prompt_norm.h"
 #include <arpa/inet.h>
 
 namespace mc5_json {
@@ -367,47 +368,15 @@ static inline std::string build_tool_defs_block(const std::vector<Value> &tools_
 }
 
 static inline bool is_volatile_sys_line(const std::string &line) {
-    return line.find("Current time:") != std::string::npos ||
-           line.find("current local time is:") != std::string::npos ||
-           line.find("Today's date is") != std::string::npos ||
-           line.find("currentDate") != std::string::npos;
+    return claude_norm::is_volatile_sys_line(line);
 }
 
 static inline bool is_volatile_sys_block(const std::string &s) {
-    return s.find("<system-reminder>") != std::string::npos ||
-           s.find("gitStatus") != std::string::npos ||
-           s.find("Current time:") != std::string::npos ||
-           s.find("current local time is:") != std::string::npos ||
-           s.find("Today's date is") != std::string::npos ||
-           s.find("currentDate") != std::string::npos;
+    return claude_norm::is_volatile_sys_block(s);
 }
 
-// Strip rotating billing headers (e.g. Claude Code's `x-anthropic-billing-header: ... cch=XXXXX;`)
-// and optionally split volatile per-turn lines into `deferred_out` so the static KV prefix stays 100% intact!
 static inline std::string normalize_sys_text(const std::string &in, std::string &deferred_out, bool allow_defer) {
-    std::string out;
-    size_t pos = 0;
-    while (pos < in.size()) {
-        size_t nl = in.find('\n', pos);
-        size_t end = (nl == std::string::npos) ? in.size() : nl;
-        std::string line = in.substr(pos, end - pos);
-        std::string tline = trim_ws(line);
-        // Drop Claude Code billing header completely (local engine never needs billing hash!)
-        if (tline.rfind("x-anthropic-billing-header:", 0) == 0) {
-            pos = (nl == std::string::npos) ? in.size() : nl + 1;
-            continue;
-        }
-        if (allow_defer && is_volatile_sys_line(tline)) {
-            if (!deferred_out.empty()) deferred_out.push_back('\n');
-            deferred_out += line;
-            pos = (nl == std::string::npos) ? in.size() : nl + 1;
-            continue;
-        }
-        if (!out.empty()) out.push_back('\n');
-        out += line;
-        pos = (nl == std::string::npos) ? in.size() : nl + 1;
-    }
-    return trim_ws(out);
+    return claude_norm::normalize_sys_text(in, deferred_out, allow_defer);
 }
 
 // Convert OpenAI or Anthropic request JSON into native MiniCPM5 prompt string
