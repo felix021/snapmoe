@@ -606,6 +606,33 @@ struct Mc5HybridEngine {
         fflush(stdout);
     }
 
+    void load_lazy(const char *path, const char *htp_lib_dir, int ctx_len, int cache_slots, int n_th, bool preload_ram, bool enable_gpu) {
+        saved_path = path; saved_htp_lib = htp_lib_dir;
+        saved_cache_slots = cache_slots; saved_preload = preload_ram; saved_use_gpu = enable_gpu;
+        saved_pin_layers = pin_layers;
+        max_ctx = ctx_len; n_threads = n_th; use_gpu = enable_gpu;
+
+        int tfd = open(path, O_RDONLY);
+        if (tfd < 0) { perror("open mc5"); exit(1); }
+        if (pread(tfd, &hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr)) { perror("pread mc5 hdr"); close(tfd); exit(1); }
+        if (hdr.magic != MC5_MAGIC || hdr.version != MC5_VERSION) {
+            fprintf(stderr, "Invalid MC5 v2 file!\n"); close(tfd); exit(1);
+        }
+        active_topk = (int)hdr.n_experts_used;
+        if (tok.vocab.empty()) {
+            size_t tok_sz = (hdr.off_embd > hdr.off_tokenizer) ? (size_t)(hdr.off_embd - hdr.off_tokenizer) : (size_t)hdr.size_tokenizer;
+            std::vector<uint8_t> tbuf(tok_sz);
+            if (pread(tfd, tbuf.data(), tok_sz, (off_t)hdr.off_tokenizer) != (ssize_t)tok_sz) {
+                perror("pread mc5 tok"); close(tfd); exit(1);
+            }
+            tok.load(tbuf.data());
+        }
+        close(tfd);
+        loaded = false;
+        printf("[mc5-v5-hybrid] Standby ready (lazy-load)! DSP=0 MB | VmRSS=%zu MB (will load on first request)\n", get_vm_rss_mb());
+        fflush(stdout);
+    }
+
     void ensure_loaded() {
         if (loaded) return;
         double t0 = now_s();
@@ -1446,7 +1473,7 @@ int main(int argc, char **argv) {
         fprintf(stderr,
             "Usage: %s -m <model.mc5> [options]\n"
             "  Inference : [-p <prompt>|-f <file>] [-n 48] [-c 2048] [--chat] [--bench-pp N]\n"
-            "  Serving   : --serve [--host 127.0.0.1] [--port 18080] [--model-name minicpm5-15b-a2.5b] [--idle-unload 180] [--kv-slots 4] [--kv-max-mb 1536]\n"
+            "  Serving   : --serve [--host 127.0.0.1] [--port 18080] [--model-name minicpm5-15b-a2.5b] [--idle-unload 180] [--lazy-load] [--kv-slots 4] [--kv-max-mb 1536]\n"
             "  Hybrid    : [--htp-lib ./lib] [--npu-frac 0.85] [--dec-dev gpu|npu-gpu|cpu] [--no-gpu] [--threads 4] [--kv-type q8|q8q4|q4|f16]\n"
             "  SpecDecode: [--spec none|ngram|self|bench-verify] [--draft-k 5] [--draft-topk 2] [--draft-skip 2]\n",
             argv[0]);
@@ -1456,7 +1483,7 @@ int main(int argc, char **argv) {
     std::string prompt = "Hello", host = "127.0.0.1", model_name = "minicpm5-15b-a2.5b", spec_mode = "none", dec_dev = "gpu", kv_type_str = "q8";
     int n_gen = 48, ctx_len = 0, topk = -1, cache_slots = 0, pin_layers = -1, ram_mb = 3450, n_threads = 4, draft_k = 5, draft_topk = 2, draft_skip = 0, bench_pp = 0, port = 18080, idle_unload = 0, kv_slots = 4, kv_max_mb = 1536;
     float exp_mass = 1.0f, npu_frac = 0.85f;
-    bool use_chat = false, preload = true, warmup_run = false, serve_mode = false, default_thinking = false, use_gpu = true;
+    bool use_chat = false, preload = true, warmup_run = false, serve_mode = false, default_thinking = false, use_gpu = true, lazy_load = false;
 
     for (int i = 1; i < argc; i++) {
         if      (strcmp(argv[i], "-m") == 0 && i+1<argc) model_path = argv[++i];
@@ -1490,6 +1517,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--kv-slots") == 0 && i+1<argc) kv_slots = atoi(argv[++i]);
         else if (strcmp(argv[i], "--kv-max-mb") == 0 && i+1<argc) kv_max_mb = atoi(argv[++i]);
         else if (strcmp(argv[i], "--idle-unload") == 0 && i+1<argc) idle_unload = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--lazy-load") == 0) lazy_load = true;
         else if (strcmp(argv[i], "--thinking") == 0) default_thinking = true;
     }
     if (!model_path) return 1;
@@ -1506,6 +1534,13 @@ int main(int argc, char **argv) {
     eng.kv_type = mc5_kv::parse_kv_type(kv_type_str.c_str());
     eng.kv_max_slots = kv_slots;
     eng.kv_max_mb = kv_max_mb;
+    if (serve_mode && lazy_load) {
+        eng.load_lazy(model_path, htp_lib, ctx_len, cache_slots, n_threads, preload, use_gpu);
+        if (topk > 0) eng.active_topk = topk;
+        eng.exp_mass_thresh = exp_mass;
+        mc5_srv::run_http_server(eng, host, port, model_name, default_thinking, spec_mode, draft_k, idle_unload);
+        return 0;
+    }
     eng.load(model_path, htp_lib, ctx_len, cache_slots, n_threads, preload, use_gpu);
     if (topk > 0) eng.active_topk = topk;
     eng.exp_mass_thresh = exp_mass;
